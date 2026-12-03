@@ -348,23 +348,24 @@ jobs:
               "$SOURCE_FILE" -o "release/${out}" \
               -Wl,--gc-sections -lws2_32 -ldnsapi -lwininet -static -s
           }
-          ZIG_LIB_INC="$(dirname "$(command -v zig)")/lib/include"
           build_zig_windows_msvc() {
             local name="$1" target="$2" xwin_arch="$3" out="$4"
+            local libc_cfg="/tmp/zig-msvc-${xwin_arch}.libc"
+            printf '%s\n' \
+              "include_dir=/tmp/xwin-sdk/sdk/include/ucrt" \
+              "sys_include_dir=/tmp/xwin-sdk/crt/include" \
+              "crt_dir=/tmp/xwin-sdk/sdk/lib/ucrt/${xwin_arch}" \
+              "msvc_lib_dir=/tmp/xwin-sdk/crt/lib/${xwin_arch}" \
+              "kernel32_lib_dir=/tmp/xwin-sdk/sdk/lib/um/${xwin_arch}" \
+              "gcc_dir=" > "$libc_cfg"
+            ZIG_LIBC="$libc_cfg" \
             ZIG_LOCAL_CACHE_DIR="/tmp/zig-cache/${name}/local" \
             ZIG_GLOBAL_CACHE_DIR="/tmp/zig-cache/global" \
             zig cc -target "$target" "${COMMON_SIZE_FLAGS[@]}" -fno-lto \
-              -nostdinc \
               -D_CRT_SECURE_NO_WARNINGS \
               -finput-charset=UTF-8 -fexec-charset=UTF-8 \
-              -isystem "$ZIG_LIB_INC" \
-              -isystem /tmp/xwin-sdk/crt/include \
-              -isystem /tmp/xwin-sdk/sdk/include/ucrt \
               -isystem /tmp/xwin-sdk/sdk/include/um \
               -isystem /tmp/xwin-sdk/sdk/include/shared \
-              -L"/tmp/xwin-sdk/crt/lib/${xwin_arch}" \
-              -L"/tmp/xwin-sdk/sdk/lib/ucrt/${xwin_arch}" \
-              -L"/tmp/xwin-sdk/sdk/lib/um/${xwin_arch}" \
               "$SOURCE_FILE" -o "release/${out}" \
               -lws2_32 -ldnsapi -lwininet -ladvapi32 -luser32 -lkernel32 -s
           }
