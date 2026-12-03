@@ -12142,6 +12142,46 @@ static const char *classify_isp_from_text(const char *txt) {
 static int http_get_ipv4_80(const char *host, const char *req_path, char *out, size_t out_sz, int timeout_ms) {
     if (!host || !out || out_sz < 16) return -1;
     out[0] = '\0';
+#ifdef _WIN32
+    char url_buf[256];
+    snprintf(url_buf, sizeof(url_buf), "http://%s%s", host, (req_path && req_path[0]) ? req_path : "/");
+    wchar_t *wurl = utf8_to_wide_alloc(url_buf);
+    if (!wurl) return -1;
+    HINTERNET hnet = InternetOpenW(L"curl/8.0", INTERNET_OPEN_TYPE_DIRECT, nullptr, nullptr, 0);
+    if (!hnet) {
+        free(wurl);
+        return -1;
+    }
+    DWORD to_ms = (DWORD)(timeout_ms > 0 ? timeout_ms : 2500);
+    InternetSetOptionW(hnet, INTERNET_OPTION_CONNECT_TIMEOUT, &to_ms, sizeof(to_ms));
+    InternetSetOptionW(hnet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to_ms, sizeof(to_ms));
+    DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_PRAGMA_NOCACHE;
+    HINTERNET hurl = InternetOpenUrlW(hnet, wurl, nullptr, 0, flags, 0);
+    free(wurl);
+    if (!hurl) {
+        debug_msg("[ISP探测] WinINet 打开 http://%s 失败 (err=%lu)", host, (unsigned long)GetLastError());
+        InternetCloseHandle(hnet);
+        return -1;
+    }
+    DWORD status_code = 0, status_sz = sizeof(status_code);
+    if (!HttpQueryInfoW(hurl, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status_code, &status_sz, nullptr) ||
+        status_code < 200 || status_code >= 300) {
+        debug_msg("[ISP探测] WinINet 请求 http://%s 返回状态码 %lu", host, (unsigned long)status_code);
+        InternetCloseHandle(hurl);
+        InternetCloseHandle(hnet);
+        return -1;
+    }
+    size_t got = 0;
+    while (got + 1 < out_sz) {
+        DWORD n = 0;
+        if (!InternetReadFile(hurl, out + got, (DWORD)(out_sz - 1 - got), &n) || n == 0) break;
+        got += (size_t)n;
+    }
+    InternetCloseHandle(hurl);
+    InternetCloseHandle(hnet);
+    out[got] = '\0';
+    return (got > 0) ? 0 : -1;
+#else
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -12222,6 +12262,7 @@ static int http_get_ipv4_80(const char *host, const char *req_path, char *out, s
     close(fd);
     out[got] = '\0';
     return (got > 0) ? 0 : -1;
+#endif
 }
 
 static void apply_isp_prefix_to_hotpools(void) {
@@ -12244,7 +12285,7 @@ static void init_isp_prefix(const Config *c) {
     static const char *const hosts[2] = { "cip.cc", "myip.ipip.net" };
     char resp[2048];
     for (int i = 0; i < 2; i++) {
-        if (http_get_ipv4_80(hosts[i], "/", resp, sizeof(resp), 1500) == 0) {
+        if (http_get_ipv4_80(hosts[i], "/", resp, sizeof(resp), 2500) == 0) {
             const char *body = strstr(resp, "\r\n\r\n");
             const char *isp = classify_isp_from_text(body ? (body + 4) : resp);
             if (isp[0]) {
