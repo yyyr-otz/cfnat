@@ -1,4 +1,4 @@
-name: Build cfnat C (All Platforms & Architectures)
+name: 构建 cfnat C（全平台 / 全架构）
 
 on:
   push:
@@ -35,29 +35,29 @@ env:
 
 jobs:
   build-all:
-    name: "Build All Platforms (Ubuntu Pool)"
+    name: "构建全平台（Ubuntu 平台）"
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: 检出仓库
         uses: actions/checkout@v6
         with:
           fetch-depth: 1
           token: ${{ github.token }}
 
-      - name: Cache Android NDK
+      - name: 准备 Android NDK 缓存
         id: cache-ndk
         if: >-
           github.event_name != 'workflow_dispatch' ||
           inputs.targets == '' ||
           contains(inputs.targets, 'all') ||
           (contains(inputs.targets, 'android') || contains(inputs.targets, 'arm64') || contains(inputs.targets, 'amd64'))
-        uses: actions/cache/restore@v4
+        uses: actions/cache@v4
         with:
           path: /tmp/android-ndk-r27c
           key: ndk-${{ runner.os }}-${{ runner.arch }}-r27c-v1
 
-      - name: Setup Android NDK (on cache miss)
+      - name: 安装 Android NDK（缓存未命中时）
         if: >-
           (github.event_name != 'workflow_dispatch' ||
           inputs.targets == '' ||
@@ -69,7 +69,7 @@ jobs:
           ndk-version: r27c
           add-to-path: true
 
-      - name: Populate or activate cached Android NDK
+      - name: 写入或激活已缓存的 Android NDK
         if: >-
           github.event_name != 'workflow_dispatch' ||
           inputs.targets == '' ||
@@ -79,37 +79,37 @@ jobs:
         run: |
           set -euo pipefail
           if [ -d /tmp/android-ndk-r27c/toolchains/llvm/prebuilt ]; then
-            echo "✅ Using cached Android NDK: /tmp/android-ndk-r27c"
+            echo "✅ 使用已缓存的 Android NDK：/tmp/android-ndk-r27c"
             echo "ANDROID_NDK_ROOT=/tmp/android-ndk-r27c" >> "$GITHUB_ENV"
           else
-            echo "📦 Caching Android NDK llvm toolchain to /tmp/android-ndk-r27c ..."
+            echo "📦 正在把 Android NDK llvm 工具链写入缓存目录 /tmp/android-ndk-r27c ..."
             mkdir -p /tmp/android-ndk-r27c/toolchains/llvm
             cp -a "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt" /tmp/android-ndk-r27c/toolchains/llvm/
             echo "ANDROID_NDK_ROOT=/tmp/android-ndk-r27c" >> "$GITHUB_ENV"
           fi
 
-      - name: Cache Zig & UPX toolchains
+      - name: 准备 Zig 与 UPX 工具链缓存
         id: cache-zig
-        uses: actions/cache/restore@v4
+        uses: actions/cache@v4
         with:
           path: |
             /tmp/zig-toolchain
             /tmp/upx-toolchain
           key: zig-upx-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.UPX_VERSION }}
 
-      - name: Cache FreeBSD sysroots
+      - name: 准备 FreeBSD sysroot 缓存
         id: cache-freebsd
         if: >-
           github.event_name != 'workflow_dispatch' ||
           inputs.targets == '' ||
           contains(inputs.targets, 'all') ||
           (contains(inputs.targets, 'freebsd') || contains(inputs.targets, 'arm64') || contains(inputs.targets, 'amd64'))
-        uses: actions/cache/restore@v4
+        uses: actions/cache@v4
         with:
           path: /tmp/freebsd-sysroot
           key: freebsd-sysroot-${{ env.FREEBSD_VER }}-v1
 
-      - name: Cache Windows SDK & CRT (xwin)
+      - name: 准备 Windows SDK 与 CRT 缓存（xwin）
         id: cache-xwin
         if: >-
           github.event_name != 'workflow_dispatch' ||
@@ -118,12 +118,12 @@ jobs:
           contains(inputs.targets, 'windows') ||
           contains(inputs.targets, 'msvc') ||
           contains(inputs.targets, 'crt')
-        uses: actions/cache/restore@v4
+        uses: actions/cache@v4
         with:
           path: /tmp/xwin-sdk
           key: xwin-sdk-${{ env.XWIN_VERSION }}-x86_64-aarch64-v1
 
-      - name: Setup Zig, UPX, FreeBSD Sysroots & Windows SDK
+      - name: 准备 Zig、UPX、FreeBSD Sysroot 与 Windows SDK
         shell: bash
         env:
           TARGETS_RAW: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'all' }}
@@ -133,15 +133,15 @@ jobs:
           case "$(uname -m)" in
             x86_64)        zig_arch="x86_64";  upx_arch="amd64" ;;
             aarch64|arm64) zig_arch="aarch64"; upx_arch="arm64" ;;
-            *) echo "Unsupported runner arch: $(uname -m)" >&2; exit 1 ;;
+            *) echo "不支持的运行器架构：$(uname -m)" >&2; exit 1 ;;
           esac
           CURL_SAFE=(curl -fsSL --connect-timeout 15 --max-time 120 --speed-limit 20480 --speed-time 15 --retry 2 --retry-delay 2)
           zig_dir="zig-${zig_arch}-linux-${ZIG_VERSION}"
           if [ -x "/tmp/zig-toolchain/${zig_dir}/zig" ]; then
-            echo "✅ Using cached Zig: /tmp/zig-toolchain/${zig_dir}"
+            echo "✅ 使用已缓存的 Zig：/tmp/zig-toolchain/${zig_dir}"
           else
             mkdir -p /tmp/zig-toolchain
-            echo "🔍 Benchmarking Zig community mirrors for ${zig_dir}.tar.xz ..."
+            echo "🔍 正在测速 Zig 社区镜像：${zig_dir}.tar.xz ..."
             mirror_list=()
             if mirrors_raw=$(curl -fsSL --connect-timeout 5 --max-time 10 https://ziglang.org/download/community-mirrors.txt 2>/dev/null); then
               : > /tmp/zig-mirrors.txt
@@ -161,7 +161,7 @@ jobs:
               done <<< "$mirrors_raw"
               wait || true
               if [ -s /tmp/zig-mirrors.txt ]; then
-                echo "Fastest reachable Zig mirrors:"
+                echo "最快的可达 Zig 镜像："
                 sort -k1 -n /tmp/zig-mirrors.txt | tee /tmp/zig-mirrors-sorted.txt
                 while IFS=' ' read -r _ murl; do
                   mirror_list+=("$murl")
@@ -170,18 +170,18 @@ jobs:
               rm -f /tmp/zig-mirrors.txt /tmp/zig-mirrors-sorted.txt
             fi
             mirror_list+=("https://ziglang.org/download/${ZIG_VERSION}")
-            echo "⬇️ Downloading ${zig_dir}.tar.xz ..."
+            echo "⬇️ 正在下载 ${zig_dir}.tar.xz ..."
             zig_ok=0
             for base_url in "${mirror_list[@]}"; do
               if "${CURL_SAFE[@]}" "${base_url}/${zig_dir}.tar.xz" -o /tmp/zig.tar.xz; then
                 zig_ok=1
-                echo "✅ Downloaded Zig from ${base_url}"
+                echo "✅ 已下载 Zig：${base_url}"
                 break
               fi
-              echo "⚠️ Mirror ${base_url} failed or timed out, trying next..."
+              echo "⚠️ 镜像 ${base_url} 失败或超时，尝试下一个 ..."
             done
             if [ "$zig_ok" -ne 1 ]; then
-              echo "❌ All Zig download mirrors failed" >&2
+              echo "❌ 所有 Zig 下载镜像均失败" >&2
               exit 1
             fi
             tar -xf /tmp/zig.tar.xz -C /tmp/zig-toolchain
@@ -191,10 +191,10 @@ jobs:
           if [[ "$TARGETS" == *" all "* || "$TARGETS" == *" linux "* || "$TARGETS" == *" linux-static "* || "$TARGETS" == *" musl "* || "$TARGETS" == *" linux-musl "* || "$TARGETS" == *"mips"* ]]; then
             upx_dir="upx-${UPX_VERSION}-${upx_arch}_linux"
             if [ -x "/tmp/upx-toolchain/${upx_dir}/upx" ]; then
-              echo "✅ Using cached UPX: /tmp/upx-toolchain/${upx_dir}"
+              echo "✅ 使用已缓存的 UPX：/tmp/upx-toolchain/${upx_dir}"
             else
               mkdir -p /tmp/upx-toolchain
-              echo "⬇️ Downloading ${upx_dir}.tar.xz ..."
+              echo "⬇️ 正在下载 ${upx_dir}.tar.xz ..."
               "${CURL_SAFE[@]}" "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/${upx_dir}.tar.xz" -o /tmp/upx.tar.xz
               tar -xf /tmp/upx.tar.xz -C /tmp/upx-toolchain
               rm -f /tmp/upx.tar.xz
@@ -208,10 +208,10 @@ jobs:
                 continue
               fi
               if [ -d "/tmp/freebsd-sysroot/${arch}/usr/include" ] && [ -d "/tmp/freebsd-sysroot/${arch}/usr/lib" ]; then
-                echo "✅ Using cached FreeBSD ${FREEBSD_VER} sysroot (${arch})"
+                echo "✅ 使用已缓存的 FreeBSD ${FREEBSD_VER} sysroot（${arch}）"
                 continue
               fi
-              echo "⬇️ Downloading FreeBSD ${FREEBSD_VER} sysroot (${arch}) ..."
+              echo "⬇️ 正在下载 FreeBSD ${FREEBSD_VER} sysroot（${arch}）..."
               mkdir -p "/tmp/freebsd-sysroot/${arch}"
               if [ "$arch" = "arm64" ]; then
                 fbsd_url="https://download.freebsd.org/releases/arm64/aarch64/${FREEBSD_VER}/base.txz"
@@ -226,9 +226,9 @@ jobs:
           # 仅在需要编译 Windows MSVC 且缓存未命中时通过 xwin 拉取 WinSDK & CRT
           if [[ "$TARGETS" == *" all "* || "$TARGETS" == *" windows "* || "$TARGETS" == *" msvc "* || "$TARGETS" == *"-msvc"* || "$TARGETS" == *" crt "* || "$TARGETS" == *"-crt"* ]]; then
             if [ -d "/tmp/xwin-sdk/crt/include" ] && [ -d "/tmp/xwin-sdk/sdk/include/ucrt" ]; then
-              echo "✅ Using cached Windows SDK & CRT (/tmp/xwin-sdk)"
+              echo "✅ 使用已缓存的 Windows SDK 与 CRT（/tmp/xwin-sdk）"
             else
-              echo "⬇️ Fetching Windows SDK & CRT via xwin ${XWIN_VERSION} ..."
+              echo "⬇️ 正在通过 xwin ${XWIN_VERSION} 拉取 Windows SDK 与 CRT ..."
               xwin_pkg="xwin-${XWIN_VERSION}-${zig_arch}-unknown-linux-musl"
               "${CURL_SAFE[@]}" "https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/${xwin_pkg}.tar.gz" -o /tmp/xwin.tar.gz
               tar -xzf /tmp/xwin.tar.gz -C /tmp
@@ -237,42 +237,7 @@ jobs:
             fi
           fi
 
-      - name: Save toolchains & sysroots cache (even on build failure)
-        if: "!cancelled()"
-        shell: bash
-        run: echo "Saving newly fetched toolchains before build..."
-
-      - name: Save Android NDK cache
-        if: "!cancelled() && steps.cache-ndk.outputs.cache-hit != 'true' && (github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'all') || contains(inputs.targets, 'android') || contains(inputs.targets, 'arm64') || contains(inputs.targets, 'amd64'))"
-        uses: actions/cache/save@v4
-        with:
-          path: /tmp/android-ndk-r27c
-          key: ndk-${{ runner.os }}-${{ runner.arch }}-r27c-v1
-
-      - name: Save Zig & UPX cache
-        if: "!cancelled() && steps.cache-zig.outputs.cache-hit != 'true'"
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            /tmp/zig-toolchain
-            /tmp/upx-toolchain
-          key: zig-upx-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.UPX_VERSION }}
-
-      - name: Save FreeBSD sysroots cache
-        if: "!cancelled() && steps.cache-freebsd.outputs.cache-hit != 'true' && (github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'all') || contains(inputs.targets, 'freebsd') || contains(inputs.targets, 'arm64') || contains(inputs.targets, 'amd64'))"
-        uses: actions/cache/save@v4
-        with:
-          path: /tmp/freebsd-sysroot
-          key: freebsd-sysroot-${{ env.FREEBSD_VER }}-v1
-
-      - name: Save Windows SDK & CRT cache
-        if: "!cancelled() && steps.cache-xwin.outputs.cache-hit != 'true' && (github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'all') || contains(inputs.targets, 'windows') || contains(inputs.targets, 'msvc') || contains(inputs.targets, 'crt'))"
-        uses: actions/cache/save@v4
-        with:
-          path: /tmp/xwin-sdk
-          key: xwin-sdk-${{ env.XWIN_VERSION }}-x86_64-aarch64-v1
-
-      - name: Build selected Ubuntu pool targets concurrently
+      - name: 并发构建所选 Ubuntu 池目标
         shell: bash
         env:
           TARGETS_RAW: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'all' }}
@@ -284,7 +249,7 @@ jobs:
           fi
           mkdir -p release /tmp/build-logs /tmp/zig-cache/global
           TARGETS_LIST="$(echo "${TARGETS_RAW:-all}" | tr '[:upper:],' '[:lower:] ')"
-          echo "Selected targets filter: ${TARGETS_LIST}"
+          echo "已选择目标筛选：${TARGETS_LIST}"
           want() {
             local tags=" $* "
             local tok sub ok
@@ -447,7 +412,7 @@ jobs:
                 -Wl,--gc-sections \
                 -lws2_32 -ldnsapi -lwininet -ladvapi32 -luser32 -lkernel32 -s
             else
-              echo "✅ [${name}] lld-link 链接完成：/OPT:REF + /OPT:ICF 生效 ($(stat -c%s "release/${out}" 2>/dev/null || echo '?') bytes)"
+              echo "✅ [${name}] lld-link 链接完成：/OPT:REF + /OPT:ICF 生效 ($(stat -c%s "release/${out}" 2>/dev/null || echo '?') 字节)"
               rm -f "$obj"
             fi
           }
@@ -532,21 +497,21 @@ jobs:
             fi
           done
           if [ "${#pids[@]}" -eq 0 ]; then
-            echo "ℹ️ No Ubuntu pool targets matched; skipping build."
+            echo "ℹ️ 未匹配到任何 Ubuntu 池目标，跳过构建。"
             exit 0
           fi
           failed=0
           for i in "${!pids[@]}"; do
             name="${names[$i]}"
             if wait "${pids[$i]}"; then
-              echo "✅ [${name}] build succeeded"
+              echo "✅ [${name}] 构建成功"
               # 每个目标的详细输出在 /tmp/build-logs/<name>.log 里（launch 做了重定向），
               # 成功时默认不打印，于是 MSVC 目标的链接器证据（lld-link 是否生效 / 是否回落）会被吞掉。
               # 这里把含 lld-link / ICF 的行回显出来，让日志本身能自证用的是哪个链接器。
               grep -hE 'lld-link|OPT:ICF' "/tmp/build-logs/${name}.log" 2>/dev/null \
                 | sed 's/^/    /' || true
             else
-              echo "❌ [${name}] build failed"
+              echo "❌ [${name}] 构建失败"
               cat "/tmp/build-logs/${name}.log"
               failed=1
             fi
@@ -556,23 +521,23 @@ jobs:
           for bin in cfnat-linux-mips cfnat-linux-mipsel; do
             if [ -f "release/${bin}" ]; then
               upx --best --lzma -o "release/${bin}-upx" "release/${bin}"
-              echo "✅ [${bin}-upx] UPX compressed"
+              echo "✅ [${bin}-upx] 已 UPX 压缩"
             fi
           done
           # 32 位 MIPS musl 动态版尝试 UPX 压缩（若不支持或体积无法再压缩则自动跳过）
           for bin in cfnat-linux-mips-musl cfnat-linux-mipsel-musl; do
             if [ -f "release/${bin}" ]; then
               if upx --best --lzma -o "release/${bin}-upx" "release/${bin}"; then
-                echo "✅ [${bin}-upx] UPX compressed"
+                echo "✅ [${bin}-upx] 已 UPX 压缩"
               else
                 rm -f "release/${bin}-upx"
-                echo "⚠️ [${bin}-upx] skipped (not compressible or unsupported by UPX)"
+                echo "⚠️ [${bin}-upx] 已跳过（无法进一步压缩或 UPX 不支持）"
               fi
             fi
           done
           ls -lh release/
 
-      - name: Upload All Platform binaries to Release
+      - name: 上传全平台产物到 Release
         if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
         shell: bash
         env:
@@ -584,7 +549,7 @@ jobs:
           shopt -s nullglob
           files=(release/cfnat-*)
           if [ "${#files[@]}" -eq 0 ]; then
-            echo "ℹ️ No binaries to upload."
+            echo "ℹ️ 没有需要上传的产物。"
             exit 0
           fi
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
@@ -596,7 +561,7 @@ jobs:
             tag="${ver:+v${ver}}"
             tag="${tag:-continuous}"
           fi
-          echo "Publishing to release tag: $tag"
+          echo "正在发布到 Release 标签：$tag"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             extra_args=()
             if [ "$PRERELEASE" = "true" ]; then
@@ -609,7 +574,7 @@ jobs:
           fi
           gh release upload "$tag" "${files[@]}" --clobber
 
-      - name: Upload test artifacts (when publish_release is false)
+      - name: 上传测试产物（未发布 Release 时）
         if: github.event_name == 'workflow_dispatch' && !inputs.publish_release
         uses: actions/upload-artifact@v4
         with:
