@@ -477,8 +477,11 @@ typedef struct {
     int ips_v6_update_mode;
     long ips_v4_update_sec;         /* mode==2 时的更新间隔（秒） */
     long ips_v6_update_sec;
-    int ips_v4_to_cidr;             /* 0=关闭, 8..31=将单 IPv4 转为该前缀 CIDR (默认开启=24) */
-    int ips_v6_to_cidr;             /* 0=关闭, 1..127=将单 IPv6 转为该前缀 CIDR (默认开启=64) */
+    int ips_v4_to_cidr;             /* 0=关闭, 8..31=将单 IPv4 转为该前缀 CIDR (默认关闭=0) */
+    int ips_v6_to_cidr;             /* 0=关闭, 1..127=将单 IPv6 转为该前缀 CIDR (默认关闭=0) */
+    int dom_v4_to_cidr;             /* doms.txt 解析 IPv4 转 CIDR (默认继承 -to-cidr) */
+    int dom_v6_to_cidr;             /* doms.txt 解析 IPv6 转 CIDR (默认继承 -to-cidr) */
+    char isp_mode[16];              /* 运营商隔离模式: auto(默认) | cm | ct | cu | off */
     LogLevel log_level;
     int cfd_mode;             /* scan_ips 内部标志: 1=纯 TCPing :7844 (跳过 :80 / TLS SNI) */
     int cfd_ips;              /* -cfd-ips=4|6|46 (默认 46) */
@@ -693,6 +696,9 @@ static void sanitize_ip_line(char *line);
 static uint32_t ipv4_to_u32(const char *s);
 static void u32_to_ipv4(uint32_t v, char *out, size_t sz);
 static uint64_t rand_u64(void);
+static int file_exists(const char *path);
+static char g_isp_prefix[8] = {0}; /* 检测或指定的运营商前缀: "cm" / "ct" / "cu" / "" */
+static void init_isp_prefix(const Config *c);
 static int ensure_ips_and_hotpool(int ips_type, int enable_h3, int is_startup);
 static const char *cfg_ips_file_for_type(int ips_type);
 static void hotpool_record_success(int ips_type, int is_udp, const char *ip, int lat_ms, int from_traffic);
@@ -1571,7 +1577,9 @@ static void usage(const char *p) {
     printf("  -balance=value            Top-K 多 IP 负载均衡槽位数 (<=1 单IP主备, >=2 开启, 上限 %d; 支持 -v4-/-v6-/-baidu-/-bd-/-cfd- 前缀)\n", MAX_BALANCE_SLOTS);
     printf("  -v4-url  / -v6-url               自定义云端优选源 URL (注入本地热库观察期，绝不覆盖官方 ips-v*.txt)\n");
     printf("  -update / -v4-update / -v6-update 云端源更新策略: 0/false | 1/true(每次启动) | *m/*h/*d(按热库同步时间戳)\n");
-    printf("  -to-cidr / -v4-to-cidr / -v6-to-cidr 单 IP 转 CIDR 并去重: 0/false | 1/true(/24或/64) | 自定义前缀\n");
+    printf("  -to-cidr / -v4-to-cidr / -v6-to-cidr / -dom-to-cidr 单 IP 转 CIDR 并去重: 0/false | 1/true(/24或/64) | 自定义前缀\n");
+    printf("  (若当前目录存在 doms.txt，将在启动与全局重扫时自动随机抽检 ipnum 个优选域名并发解析入池)\n");
+    printf("  -isp=<mode>        运营商热库/缓存前缀隔离: auto(默认探测IPv4出口) | cm | ct | cu | off\n");
     printf("  注: 以上参数均支持 -v4- 或 -v6- 前缀实现精细化覆盖，如 -v6-code=200 -v4-delay=150\n");
 }
 
@@ -1678,6 +1686,9 @@ static void cfg_defaults(Config *c) {
     c->ips_v6_update_sec = 0;
     c->ips_v4_to_cidr = 0;
     c->ips_v6_to_cidr = 0;
+    c->dom_v4_to_cidr = 0;
+    c->dom_v6_to_cidr = 0;
+    strcpy(c->isp_mode, "auto");
     c->use_baidu_proxy = 0;
     c->baidu_port = DEFAULT_BAIDU_PORT;
     c->baidu_ipnum = DEFAULT_BAIDU_IPNUM;
@@ -1723,6 +1734,7 @@ static void parse_args(Config *c, int argc, char **argv) {
     int has_v6_upd = 0, v6_upd_mode = 0; long v6_upd_sec = 0;
     int has_g_cidr = 0, g_cidr_v4 = 0, g_cidr_v6 = 0;
     int has_v4_cidr = 0, v4_cidr = 0;
+    int has_dom_cidr = 0, dom_cidr_v4 = 0, dom_cidr_v6 = 0;
     int has_v6_cidr = 0, v6_cidr = 0;
     char v4_colo[256] = {0}, v6_colo[256] = {0};
     char v4_domain[MAX_DOMAIN_LEN] = {0}, v6_domain[MAX_DOMAIN_LEN] = {0};
@@ -1936,6 +1948,36 @@ static void parse_args(Config *c, int argc, char **argv) {
         } else if (!strcmp(key, "v6-to-cidr")) {
             has_v6_cidr = 1;
             v6_cidr = parse_to_cidr_spec(val, 64, 1, 127);
+        } else if (!strcmp(key, "dom-to-cidr")) {
+            has_dom_cidr = 1;
+            if (!val || !val[0] || !strcasecmp(val, "true") || !strcasecmp(val, "on") || !strcasecmp(val, "yes") || !strcmp(val, "1")) {
+                dom_cidr_v4 = 24; dom_cidr_v6 = 64;
+            } else if (!strcasecmp(val, "false") || !strcasecmp(val, "off") || !strcasecmp(val, "no") || !strcmp(val, "0")) {
+                dom_cidr_v4 = 0; dom_cidr_v6 = 0;
+            } else {
+                const char *p = (val[0] == '/') ? (val + 1) : val;
+                int v = atoi(p);
+                if (v >= 8 && v <= 31) { dom_cidr_v4 = v; dom_cidr_v6 = 64; }
+                else if (v >= 32 && v <= 127) { dom_cidr_v4 = 24; dom_cidr_v6 = v; }
+                else if (v >= 1 && v <= 7) { dom_cidr_v4 = 0; dom_cidr_v6 = v; }
+                else {
+                    warn_msg("参数 -dom-to-cidr=%s 超出合法范围，已回退默认 /24 与 /64", val);
+                    dom_cidr_v4 = 24; dom_cidr_v6 = 64;
+                }
+            }
+        }
+        else if (!strcmp(key, "isp") && val && val[0]) {
+            if (!strcasecmp(val, "auto") || !strcasecmp(val, "cm") || !strcasecmp(val, "ct") ||
+                !strcasecmp(val, "cu") || !strcasecmp(val, "off") || !strcasecmp(val, "none") || !strcmp(val, "0")) {
+                if (!strcasecmp(val, "none") || !strcmp(val, "0")) strcpy(c->isp_mode, "off");
+                else {
+                    snprintf(c->isp_mode, sizeof(c->isp_mode), "%s", val);
+                    for (char *p = c->isp_mode; *p; p++) *p = (char)tolower((unsigned char)*p);
+                }
+            } else {
+                warn_msg("参数 -isp=%s 无效（支持 auto|cm|ct|cu|off），已回退 auto", val);
+                strcpy(c->isp_mode, "auto");
+            }
         }
         else if ((!strcmp(key, "stats-interval") || !strcmp(key, "log-interval")) && val) {
             int v = atoi(val);
@@ -1960,6 +2002,14 @@ static void parse_args(Config *c, int argc, char **argv) {
 
     if (has_v6_cidr) c->ips_v6_to_cidr = v6_cidr;
     else if (has_g_cidr) c->ips_v6_to_cidr = g_cidr_v6;
+
+    if (has_dom_cidr) {
+        c->dom_v4_to_cidr = dom_cidr_v4;
+        c->dom_v6_to_cidr = dom_cidr_v6;
+    } else if (has_g_cidr) {
+        c->dom_v4_to_cidr = g_cidr_v4;
+        c->dom_v6_to_cidr = g_cidr_v6;
+    }
 
     /* 统一合并全局 exclude-colo 到 c->colo */
     if (exclude_colo_buf[0]) {
@@ -2252,8 +2302,18 @@ static void log_current_config(const Config *c) {
         log_msg("  [IPv6 热库/云端源] 底座: ips-v6.txt | 云端URL: %s | 更新: %s | 单IP转CIDR: %s",
                 c->ips_v6_url[0] ? c->ips_v6_url : "(仅本地热库+官方底座)", upd, cidr_s);
     }
-    log_msg("  全局设置: 出站网卡: %s | 运行指标间隔: %d 秒 (0=关闭) | H3探针: %s | 日志级别: %s",
-            c->bind_if[0] ? c->bind_if : "(系统默认路由)", c->stats_interval,
+    if (file_exists("doms.txt") || c->dom_v4_to_cidr || c->dom_v6_to_cidr) {
+        char dc_s[48] = "关 (保留解析原IP)";
+        if (c->dom_v4_to_cidr || c->dom_v6_to_cidr) {
+            snprintf(dc_s, sizeof(dc_s), "v4:/%d v6:/%d", c->dom_v4_to_cidr, c->dom_v6_to_cidr);
+        }
+        log_msg("  [优选域名种子] 文件: doms.txt (%s) | 每轮抽检: %d | 单IP转CIDR: %s",
+                file_exists("doms.txt") ? "已检测到" : "未找到", c->ipnum, dc_s);
+    }
+    log_msg("  全局设置: 出站网卡: %s | 运营商隔离(-isp=%s): %s | 运行指标间隔: %d 秒 (0=关闭) | H3探针: %s | 日志级别: %s",
+            c->bind_if[0] ? c->bind_if : "(系统默认路由)",
+            c->isp_mode, g_isp_prefix[0] ? g_isp_prefix : "(默认无前缀)",
+            c->stats_interval,
             c->h3_client ? "QUIC-v1-ClientHello" : "轻量VN", c->log_name);
     /* 健康检查节奏本身是自适应的（失败 10s / 稳定 30s / 连续成功 5 次后 60s），不受任何间隔参数影响；
      * -health-log 只决定「健康状态行」这类 debug 明细的输出频率。这里显式写出来，避免把两者混为一谈。 */
@@ -2939,7 +2999,7 @@ typedef struct {
 typedef struct {
     int ips_type;
     int is_udp;
-    const char *path;
+    char path[96];
     size_t cap_limit;
     HotEntry *items;
     size_t len, cap;
@@ -3307,6 +3367,327 @@ static size_t hotpool_inject_file_locked(HotPool *hp, const char *tmp_path, int 
     return injected;
 }
 
+#define DEFAULT_DOMS_FILE "doms.txt"
+#define DOM_RESOLVE_SOFT_TIMEOUT_MS 3000
+#define DOM_RESOLVE_SHARE_WINDOW_MS 10000
+
+typedef struct {
+    pthread_mutex_t mu;
+    int64_t last_resolve_ms;
+    StringList v4_ips;
+    StringList v6_ips;
+} DomSeedCache;
+
+static DomSeedCache g_dom_cache = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+typedef struct {
+    char **domains;
+    size_t count;
+    atomic_size_t next_idx;
+    atomic_int refcount;
+    atomic_int timed_out;
+    int total_workers;
+    int done_workers;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    StringList out_v4;
+    StringList out_v6;
+    DedupSet64 seen_v4;
+    DedupSet64 seen_v6;
+} DomResolveJob;
+
+static void dom_job_release(DomResolveJob *job) {
+    if (!job) return;
+    if (atomic_fetch_sub_explicit(&job->refcount, 1, memory_order_acq_rel) == 1) {
+        if (job->domains) {
+            for (size_t i = 0; i < job->count; i++) free(job->domains[i]);
+            free(job->domains);
+        }
+        strlist_free(&job->out_v4);
+        strlist_free(&job->out_v6);
+        dedup_free(&job->seen_v4);
+        dedup_free(&job->seen_v6);
+        pthread_cond_destroy(&job->cv);
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+    }
+}
+
+static void sanitize_dom_line(char *line) {
+    if (!line) return;
+    char *c = strchr(line, '#');
+    if (c) *c = '\0';
+    c = strstr(line, "//");
+    if (c) {
+        if (c > line && *(c - 1) == ':') {
+            memmove(line, c + 2, strlen(c + 2) + 1);
+            c = strstr(line, "//");
+            if (c) *c = '\0';
+        } else {
+            *c = '\0';
+        }
+    }
+    trim_line(line);
+    if (!line[0]) return;
+    for (char *p = line; *p; p++) {
+        if (*p == '/' || *p == ' ' || *p == '\t' || *p == ',') { *p = '\0'; break; }
+    }
+    if (line[0] == '[') {
+        char *rb = strchr(line, ']');
+        if (rb) {
+            *rb = '\0';
+            memmove(line, line + 1, strlen(line + 1) + 1);
+        }
+    } else {
+        char *colon = strchr(line, ':');
+        if (colon && !strchr(colon + 1, ':')) *colon = '\0';
+    }
+    trim_line(line);
+    size_t n = strlen(line);
+    while (n > 0 && line[n - 1] == '.') line[--n] = '\0';
+    for (size_t i = 0; i < n; i++) line[i] = (char)tolower((unsigned char)line[i]);
+}
+
+static void *dom_resolve_worker(void *arg) {
+    DomResolveJob *job = (DomResolveJob *)arg;
+    for (;;) {
+        if (atomic_load_explicit(&job->timed_out, memory_order_acquire) || !atomic_load(&g_running)) break;
+        size_t idx = atomic_fetch_add_explicit(&job->next_idx, 1, memory_order_relaxed);
+        if (idx >= job->count) break;
+
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo *res = nullptr;
+        if (getaddrinfo(job->domains[idx], nullptr, &hints, &res) == 0 && res) {
+            if (!atomic_load_explicit(&job->timed_out, memory_order_acquire)) {
+                pthread_mutex_lock(&job->mu);
+                if (!atomic_load_explicit(&job->timed_out, memory_order_acquire)) {
+                    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+                        char ipbuf[MAX_IP_LEN] = {0};
+                        if (ai->ai_family == AF_INET) {
+                            const struct sockaddr_in *s4 = (const struct sockaddr_in *)ai->ai_addr;
+                            if (inet_ntop(AF_INET, &s4->sin_addr, ipbuf, sizeof(ipbuf))) {
+                                if (dedup_insert(&job->seen_v4, fnv1a_64_bytes(ipbuf, strlen(ipbuf)))) {
+                                    strlist_add(&job->out_v4, ipbuf);
+                                }
+                            }
+                        } else if (ai->ai_family == AF_INET6) {
+                            const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ai->ai_addr;
+                            if (inet_ntop(AF_INET6, &s6->sin6_addr, ipbuf, sizeof(ipbuf))) {
+                                if (dedup_insert(&job->seen_v6, fnv1a_64_bytes(ipbuf, strlen(ipbuf)))) {
+                                    strlist_add(&job->out_v6, ipbuf);
+                                }
+                            }
+                        }
+                    }
+                }
+                pthread_mutex_unlock(&job->mu);
+            }
+            freeaddrinfo(res);
+        }
+    }
+    pthread_mutex_lock(&job->mu);
+    job->done_workers++;
+    if (job->done_workers >= job->total_workers) {
+        pthread_cond_signal(&job->cv);
+    }
+    pthread_mutex_unlock(&job->mu);
+    dom_job_release(job);
+    return nullptr;
+}
+
+/* 抽检 doms.txt 中最多 sample_n 个优选域名并发调系统 getaddrinfo（双栈共享 10s 窗口，3s 软超时防卡死） */
+static int dom_resolve_round(size_t sample_n) {
+    if (!file_exists(DEFAULT_DOMS_FILE)) {
+        pthread_mutex_lock(&g_dom_cache.mu);
+        strlist_free(&g_dom_cache.v4_ips);
+        strlist_free(&g_dom_cache.v6_ips);
+        g_dom_cache.last_resolve_ms = 0;
+        pthread_mutex_unlock(&g_dom_cache.mu);
+        return 0;
+    }
+
+    int64_t t_now = now_ms();
+    pthread_mutex_lock(&g_dom_cache.mu);
+    if (g_dom_cache.last_resolve_ms > 0 && (t_now - g_dom_cache.last_resolve_ms) < DOM_RESOLVE_SHARE_WINDOW_MS) {
+        int has_any = (g_dom_cache.v4_ips.len > 0 || g_dom_cache.v6_ips.len > 0);
+        pthread_mutex_unlock(&g_dom_cache.mu);
+        return has_any;
+    }
+    pthread_mutex_unlock(&g_dom_cache.mu);
+
+    FILE *fp = fopen(DEFAULT_DOMS_FILE, "r");
+    if (!fp) return 0;
+    StringList all_doms = {0};
+    DedupSet64 seen_doms = {0};
+    char line[MAX_LINE];
+    while (fgets(line, sizeof(line), fp)) {
+        sanitize_dom_line(line);
+        if (!line[0]) continue;
+        if (dedup_insert(&seen_doms, fnv1a_64_bytes(line, strlen(line)))) {
+            strlist_add(&all_doms, line);
+        }
+    }
+    fclose(fp);
+    dedup_free(&seen_doms);
+    if (all_doms.len == 0) {
+        strlist_free(&all_doms);
+        return 0;
+    }
+
+    if (sample_n == 0) sample_n = 20;
+    size_t pick_n = (all_doms.len <= sample_n) ? all_doms.len : sample_n;
+
+    DomResolveJob *job = (DomResolveJob *)calloc(1, sizeof(DomResolveJob));
+    if (!job) {
+        strlist_free(&all_doms);
+        return 0;
+    }
+    job->domains = (char **)calloc(pick_n, sizeof(char *));
+    if (!job->domains) {
+        free(job);
+        strlist_free(&all_doms);
+        return 0;
+    }
+    if (all_doms.len <= sample_n) {
+        for (size_t i = 0; i < pick_n; i++) {
+            job->domains[i] = strdup(all_doms.items[i]);
+        }
+    } else {
+        size_t *ord = (size_t *)malloc(all_doms.len * sizeof(size_t));
+        if (!ord) {
+            free(job->domains);
+            free(job);
+            strlist_free(&all_doms);
+            return 0;
+        }
+        for (size_t i = 0; i < all_doms.len; i++) ord[i] = i;
+        for (size_t i = 0; i < pick_n; i++) {
+            size_t j = i + (size_t)(rand_u64() % (all_doms.len - i));
+            size_t tmp = ord[i]; ord[i] = ord[j]; ord[j] = tmp;
+            job->domains[i] = strdup(all_doms.items[ord[i]]);
+        }
+        free(ord);
+    }
+    size_t total_doms = all_doms.len;
+    strlist_free(&all_doms);
+
+    size_t actual_pick = 0;
+    for (size_t i = 0; i < pick_n; i++) {
+        if (job->domains[i]) job->domains[actual_pick++] = job->domains[i];
+    }
+    job->count = actual_pick;
+    if (job->count == 0) {
+        free(job->domains);
+        free(job);
+        return 0;
+    }
+
+    pthread_mutex_init(&job->mu, nullptr);
+    pthread_cond_init(&job->cv, nullptr);
+    atomic_init(&job->next_idx, 0);
+    atomic_init(&job->timed_out, 0);
+    int workers = (job->count < 16) ? (int)job->count : 16;
+    if (workers < 1) workers = 1;
+    job->total_workers = workers;
+    atomic_init(&job->refcount, 1 + workers);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    int spawned = 0;
+    for (int i = 0; i < workers; i++) {
+        pthread_t tid;
+        if (pthread_create(&tid, &attr, dom_resolve_worker, job) == 0) {
+            pthread_detach(tid);
+            spawned++;
+        } else {
+            atomic_fetch_sub_explicit(&job->refcount, 1, memory_order_relaxed);
+        }
+    }
+    pthread_attr_destroy(&attr);
+
+    int hit_timeout = 0;
+    pthread_mutex_lock(&job->mu);
+    job->total_workers = spawned;
+    if (spawned > 0) {
+        struct timespec ts;
+        timespec_get(&ts, TIME_UTC);
+        ts.tv_sec += DOM_RESOLVE_SOFT_TIMEOUT_MS / 1000;
+        ts.tv_nsec += (DOM_RESOLVE_SOFT_TIMEOUT_MS % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        while (job->done_workers < job->total_workers) {
+            if (pthread_cond_timedwait(&job->cv, &job->mu, &ts) == ETIMEDOUT) {
+                hit_timeout = 1;
+                break;
+            }
+        }
+    }
+    atomic_store_explicit(&job->timed_out, 1, memory_order_release);
+
+    StringList new_v4 = job->out_v4;
+    StringList new_v6 = job->out_v6;
+    memset(&job->out_v4, 0, sizeof(job->out_v4));
+    memset(&job->out_v6, 0, sizeof(job->out_v6));
+    pthread_mutex_unlock(&job->mu);
+
+    size_t v4_cnt = new_v4.len, v6_cnt = new_v6.len;
+    pthread_mutex_lock(&g_dom_cache.mu);
+    strlist_free(&g_dom_cache.v4_ips);
+    strlist_free(&g_dom_cache.v6_ips);
+    g_dom_cache.v4_ips = new_v4;
+    g_dom_cache.v6_ips = new_v6;
+    g_dom_cache.last_resolve_ms = now_ms();
+    pthread_mutex_unlock(&g_dom_cache.mu);
+
+    dom_job_release(job);
+
+    log_msg("[doms.txt] 抽检 %zu/%zu 个优选域名 -> 解析去重得 IPv4 %zu 个 / IPv6 %zu 个%s",
+            actual_pick, total_doms, v4_cnt, v6_cnt, hit_timeout ? " (3s软超时截断)" : "");
+    return (v4_cnt > 0 || v6_cnt > 0) ? 1 : 0;
+}
+
+static StringList dom_cache_snapshot(int ips_type) {
+    StringList out = {0};
+    pthread_mutex_lock(&g_dom_cache.mu);
+    const StringList *src_list = (ips_type == 6) ? &g_dom_cache.v6_ips : &g_dom_cache.v4_ips;
+    for (size_t i = 0; i < src_list->len; i++) {
+        strlist_add(&out, src_list->items[i]);
+    }
+    pthread_mutex_unlock(&g_dom_cache.mu);
+    return out;
+}
+
+static size_t hotpool_inject_list_locked(HotPool *hp, const StringList *ips, int to_cidr) {
+    if (!hp || !ips || ips->len == 0) return 0;
+    size_t injected = 0;
+    DedupSet64 seen = {0};
+    for (size_t i = 0; i < ips->len; i++) {
+        const char *ip = ips->items[i];
+        if (!ip || !ip[0]) continue;
+        int pfx = (hp->ips_type == 6) ? 128 : 32;
+        if (hp->ips_type == 6) {
+            if (!strchr(ip, ':')) continue;
+            if (to_cidr >= 1 && to_cidr <= 127) pfx = to_cidr;
+        } else {
+            if (strchr(ip, ':')) continue;
+            if (to_cidr >= 8 && to_cidr <= 31) pfx = to_cidr;
+        }
+        char norm[MAX_IP_LEN];
+        if (normalize_subnet_str(hp->ips_type, ip, pfx, norm, sizeof(norm)) != 0) continue;
+        char kbuf[MAX_IP_LEN + 8];
+        int klen = snprintf(kbuf, sizeof(kbuf), "%s/%d", norm, pfx);
+        if (!dedup_insert(&seen, fnv1a_64_bytes(kbuf, (size_t)klen))) continue;
+        hotpool_upsert_locked(hp, norm, (uint8_t)pfx, 0, 0, 1);
+        injected++;
+        if (injected >= hp->cap_limit) break;
+    }
+    dedup_free(&seen);
+    return injected;
+}
+
 /* 统一准备官方底座 + 云端外援注入热库（官方底座失败但热库或云端可用时容错放行） */
 static int ensure_ips_and_hotpool(int ips_type, int enable_h3, int is_startup) {
     int is_v6 = (ips_type == 6);
@@ -3411,9 +3792,44 @@ static int ensure_ips_and_hotpool(int ips_type, int enable_h3, int is_startup) {
             remove(tmp);
         }
     }
+
+    int dom_ok = 0;
+    if (file_exists(DEFAULT_DOMS_FILE)) {
+        int stack_ipnum = is_v6 ? (g_cfg.prof_v6.ipnum > 0 ? g_cfg.prof_v6.ipnum : g_cfg.ipnum)
+                                : (g_cfg.prof_v4.ipnum > 0 ? g_cfg.prof_v4.ipnum : g_cfg.ipnum);
+        if (stack_ipnum <= 0) stack_ipnum = 20;
+        int dom_to_cidr = is_v6 ? g_cfg.dom_v6_to_cidr : g_cfg.dom_v4_to_cidr;
+        dom_resolve_round((size_t)stack_ipnum);
+        StringList dom_ips = dom_cache_snapshot(ips_type);
+        if (dom_ips.len > 0) {
+            pthread_mutex_lock(&hp_tcp->mu);
+            size_t n_dom = hotpool_inject_list_locked(hp_tcp, &dom_ips, dom_to_cidr);
+            if (n_dom > 0) {
+                hp_tcp->dirty = 1;
+                hotpool_save_locked(hp_tcp);
+            }
+            hp_tcp_len = hp_tcp->len;
+            pthread_mutex_unlock(&hp_tcp->mu);
+
+            if (enable_h3) {
+                pthread_mutex_lock(&hp_udp->mu);
+                size_t n_dom_u = hotpool_inject_list_locked(hp_udp, &dom_ips, dom_to_cidr);
+                if (n_dom_u > 0) {
+                    hp_udp->dirty = 1;
+                    hotpool_save_locked(hp_udp);
+                }
+                hp_udp_len = hp_udp->len;
+                pthread_mutex_unlock(&hp_udp->mu);
+            }
+            dom_ok = 1;
+            log_msg("IPv%d 优选域名种子已注入热库观察期: %zu 条（转CIDR: %s，热库总计 %zu 条）",
+                    is_v6 ? 6 : 4, n_dom, dom_to_cidr ? "是" : "否", hp_tcp_len);
+        }
+        strlist_free(&dom_ips);
+    }
     pthread_mutex_unlock(mu);
 
-    return (base_ok || cloud_ok || hp_tcp_len > 0 || hp_udp_len > 0) ? 0 : -1;
+    return (base_ok || cloud_ok || dom_ok || hp_tcp_len > 0 || hp_udp_len > 0) ? 0 : -1;
 }
 
 static void sample_one_ip_from_hot_entry(int ips_type, const HotEntry *e, StringList *out) {
@@ -3473,8 +3889,28 @@ static StringList build_smart_ip_list(int ips_type, int is_udp, int random_mode,
     }
     pthread_mutex_unlock(&hp->mu);
 
+    StringList dom_ips = dom_cache_snapshot(ips_type);
     if (hp_len == 0) {
-        return load_ip_list(base_file, random_mode, v6_split, v4_tc, v6_tc);
+        StringList base = file_exists(base_file)
+                          ? load_ip_list(base_file, random_mode, v6_split, v4_tc, v6_tc)
+                          : (StringList){0};
+        if (dom_ips.len == 0) return base;
+        DedupSet64 seen = {0};
+        StringList merged = {0};
+        for (size_t i = 0; i < dom_ips.len; i++) {
+            if (dedup_insert(&seen, fnv1a_64_bytes(dom_ips.items[i], strlen(dom_ips.items[i])))) {
+                strlist_add(&merged, dom_ips.items[i]);
+            }
+        }
+        for (size_t i = 0; i < base.len; i++) {
+            if (dedup_insert(&seen, fnv1a_64_bytes(base.items[i], strlen(base.items[i])))) {
+                strlist_add(&merged, base.items[i]);
+            }
+        }
+        dedup_free(&seen);
+        strlist_free(&dom_ips);
+        strlist_free(&base);
+        return merged;
     }
 
     size_t budget = target_ipnum * 6;
@@ -3485,26 +3921,51 @@ static StringList build_smart_ip_list(int ips_type, int is_udp, int random_mode,
     size_t q_base = budget - q_gold - q_sand; /* 20% 官方底座随机探索 */
 
     StringList out = {0};
-    size_t n_gold = 0, n_sand = 0, n_base = 0;
+    DedupSet64 seen = {0};
+    size_t n_dom = 0, n_gold = 0, n_sand = 0, n_base = 0;
+
+    /* 0. 当轮 doms.txt 抽检解析出的原 IP 全量优先参与本轮测优排序 */
+    for (size_t i = 0; i < dom_ips.len; i++) {
+        if (dedup_insert(&seen, fnv1a_64_bytes(dom_ips.items[i], strlen(dom_ips.items[i])))) {
+            strlist_add(&out, dom_ips.items[i]);
+            n_dom++;
+        }
+    }
+    strlist_free(&dom_ips);
 
     /* 1. 黄金段（hits >= 2，按当前时段衰减分已排降序） */
     for (size_t i = 0; i < hp_len && n_gold < q_gold; i++) {
         if (snap[i].hits >= 2) {
+            size_t before = out.len;
             sample_one_ip_from_hot_entry(ips_type, &snap[i], &out);
-            n_gold++;
+            if (out.len > before && !dedup_insert(&seen, fnv1a_64_bytes(out.items[before], strlen(out.items[before])))) {
+                out.len = before;
+            } else if (out.len > before) {
+                n_gold++;
+            }
         }
     }
     /* 2. 观察期 / 云端注入段（hits == 1） */
     for (size_t i = 0; i < hp_len && n_sand < q_sand; i++) {
         if (snap[i].hits <= 1) {
+            size_t before = out.len;
             sample_one_ip_from_hot_entry(ips_type, &snap[i], &out);
-            n_sand++;
+            if (out.len > before && !dedup_insert(&seen, fnv1a_64_bytes(out.items[before], strlen(out.items[before])))) {
+                out.len = before;
+            } else if (out.len > before) {
+                n_sand++;
+            }
         }
     }
     /* 若观察期不足，从黄金 /48 再探新 /64 或从黄金段二次抽不同后缀补齐 */
     for (size_t i = 0; i < hp_len && (n_gold + n_sand) < (q_gold + q_sand); i++) {
+        size_t before = out.len;
         sample_one_ip_from_hot_entry(ips_type, &snap[i], &out);
-        n_sand++;
+        if (out.len > before && !dedup_insert(&seen, fnv1a_64_bytes(out.items[before], strlen(out.items[before])))) {
+            out.len = before;
+        } else if (out.len > before) {
+            n_sand++;
+        }
     }
     free(snap);
 
@@ -3513,16 +3974,25 @@ static StringList build_smart_ip_list(int ips_type, int is_udp, int random_mode,
         StringList base_ips = load_ip_list(base_file, 1, v6_split, v4_tc, v6_tc);
         size_t need = (out.len < budget) ? (budget - out.len) : q_base;
         if (need > base_ips.len) need = base_ips.len;
-        for (size_t i = 0; i < need; i++) {
-            strlist_add(&out, base_ips.items[i]);
-            n_base++;
+        for (size_t i = 0; i < base_ips.len && n_base < need; i++) {
+            if (dedup_insert(&seen, fnv1a_64_bytes(base_ips.items[i], strlen(base_ips.items[i])))) {
+                strlist_add(&out, base_ips.items[i]);
+                n_base++;
+            }
         }
         strlist_free(&base_ips);
     }
+    dedup_free(&seen);
 
-    log_msg("[%s] 智能热库抽样完成: 共 %zu 个候选（黄金段 %zu + 观察/云端 %zu + 官方探索 %zu）",
-            ips_type == 6 ? (is_udp ? "IPv6/H3" : "IPv6/H2") : (is_udp ? "IPv4/H3" : "IPv4/H2"),
-            out.len, n_gold, n_sand, n_base);
+    if (n_dom > 0) {
+        log_msg("[%s] 智能热库抽样完成: 共 %zu 个候选（域名直出 %zu + 黄金段 %zu + 观察/云端 %zu + 官方探索 %zu）",
+                ips_type == 6 ? (is_udp ? "IPv6/H3" : "IPv6/H2") : (is_udp ? "IPv4/H3" : "IPv4/H2"),
+                out.len, n_dom, n_gold, n_sand, n_base);
+    } else {
+        log_msg("[%s] 智能热库抽样完成: 共 %zu 个候选（黄金段 %zu + 观察/云端 %zu + 官方探索 %zu）",
+                ips_type == 6 ? (is_udp ? "IPv6/H3" : "IPv6/H2") : (is_udp ? "IPv4/H3" : "IPv4/H2"),
+                out.len, n_gold, n_sand, n_base);
+    }
     return out;
 }
 
@@ -5902,25 +6372,27 @@ CFNAT_NODISCARD static inline int udp_probe_timeout_ms(int cfg_delay_ms) {
 #define CACHE_QUICK_CHECK_COUNT 5
 
 static const char *candidate_cache_file_for_profile(const char *mode, int ips_type) {
-    if (mode && strcmp(mode, "cfd") == 0) return "cfd-cache.txt";
-    if (mode && strcmp(mode, "baidu") == 0) {
-        return ips_type == 6 ? "baidu-cache-v6.txt" : "baidu-cache-v4.txt";
-    }
-    if (mode && strcmp(mode, "mixed") == 0) {
-        return ips_type == 6 ? "mixed-cache-v6.txt" : "mixed-cache-v4.txt";
-    }
-    return ips_type == 6 ? "direct-cache-v6.txt" : "direct-cache-v4.txt";
+    const char *base;
+    if (mode && strcmp(mode, "cfd") == 0) base = "cfd-cache.txt";
+    else if (mode && strcmp(mode, "baidu") == 0) base = ips_type == 6 ? "baidu-cache-v6.txt" : "baidu-cache-v4.txt";
+    else if (mode && strcmp(mode, "mixed") == 0) base = ips_type == 6 ? "mixed-cache-v6.txt" : "mixed-cache-v4.txt";
+    else base = ips_type == 6 ? "direct-cache-v6.txt" : "direct-cache-v4.txt";
+    if (!g_isp_prefix[0]) return base;
+    static thread_local char buf[96];
+    snprintf(buf, sizeof(buf), "%s-%s", g_isp_prefix, base);
+    return buf;
 }
 
 static const char *candidate_cache_file_for_profile_udp(const char *mode, int ips_type) {
-    if (mode && strcmp(mode, "cfd") == 0) return "cfd-cache-udp.txt";
-    if (mode && strcmp(mode, "baidu") == 0) {
-        return ips_type == 6 ? "baidu-cache-v6-udp.txt" : "baidu-cache-v4-udp.txt";
-    }
-    if (mode && strcmp(mode, "mixed") == 0) {
-        return ips_type == 6 ? "mixed-cache-v6-udp.txt" : "mixed-cache-v4-udp.txt";
-    }
-    return ips_type == 6 ? "direct-cache-v6-udp.txt" : "direct-cache-v4-udp.txt";
+    const char *base;
+    if (mode && strcmp(mode, "cfd") == 0) base = "cfd-cache-udp.txt";
+    else if (mode && strcmp(mode, "baidu") == 0) base = ips_type == 6 ? "baidu-cache-v6-udp.txt" : "baidu-cache-v4-udp.txt";
+    else if (mode && strcmp(mode, "mixed") == 0) base = ips_type == 6 ? "mixed-cache-v6-udp.txt" : "mixed-cache-v4-udp.txt";
+    else base = ips_type == 6 ? "direct-cache-v6-udp.txt" : "direct-cache-v4-udp.txt";
+    if (!g_isp_prefix[0]) return base;
+    static thread_local char buf[96];
+    snprintf(buf, sizeof(buf), "%s-%s", g_isp_prefix, base);
+    return buf;
 }
 
 static StringList load_cfd_ip_list(int ips_filter, const char *custom_file) {
@@ -6116,10 +6588,11 @@ static ResultList load_candidate_cache(const char *path) {
 }
 
 static int ips_file_newer_than_cache(int ips_type, const char *cache_path) {
-    time_t ip_mt = 0, cache_mt = 0;
-    if (file_mtime_and_size(cfg_ips_file_for_type(ips_type), &ip_mt, nullptr) != 0) return 0;
+    time_t ip_mt = 0, dom_mt = 0, cache_mt = 0;
     if (file_mtime_and_size(cache_path, &cache_mt, nullptr) != 0) return 0;
-    return ip_mt > cache_mt;
+    if (file_mtime_and_size(cfg_ips_file_for_type(ips_type), &ip_mt, nullptr) == 0 && ip_mt > cache_mt) return 1;
+    if (file_mtime_and_size(DEFAULT_DOMS_FILE, &dom_mt, nullptr) == 0 && dom_mt > cache_mt) return 1;
+    return 0;
 }
 
 static int try_use_candidate_cache(BaiduProxyPool *proxy_pool, ResultList *out) {
@@ -11634,6 +12107,142 @@ static void carrier_try_bind_cfd_multi(CarrierRuntime *rt, int use_h2, int use_h
     }
 }
 
+static const char *classify_isp_from_text(const char *txt) {
+    if (!txt || !txt[0]) return "";
+    if (strstr(txt, "电信") || cfnat_strcasestr(txt, "chinanet") ||
+        cfnat_strcasestr(txt, "china telecom") || cfnat_strcasestr(txt, "telecom") ||
+        cfnat_strcasestr(txt, "AS4134") || cfnat_strcasestr(txt, "AS4809") || cfnat_strcasestr(txt, "AS4812")) {
+        return "ct";
+    }
+    if (strstr(txt, "移动") || cfnat_strcasestr(txt, "china mobile") ||
+        cfnat_strcasestr(txt, "cmnet") || cfnat_strcasestr(txt, "mobile") ||
+        cfnat_strcasestr(txt, "AS9808") || cfnat_strcasestr(txt, "AS5604")) {
+        return "cm";
+    }
+    if (strstr(txt, "联通") || cfnat_strcasestr(txt, "china unicom") ||
+        cfnat_strcasestr(txt, "unicom") || cfnat_strcasestr(txt, "cncgroup") ||
+        cfnat_strcasestr(txt, "AS4837") || cfnat_strcasestr(txt, "AS9929")) {
+        return "cu";
+    }
+    return "";
+}
+
+static int http_get_ipv4_80(const char *host, const char *req_path, char *out, size_t out_sz, int timeout_ms) {
+    if (!host || !out || out_sz < 16) return -1;
+    out[0] = '\0';
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = nullptr;
+    if (getaddrinfo(host, "80", &hints, &res) != 0 || !res) return -1;
+
+    socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (cfnat_socket_invalid(fd)) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    set_nonblock(fd, 1);
+    if (g_cfg.bind_if[0]) (void)bind_socket_to_interface(fd, AF_INET);
+
+    int64_t deadline = now_ms() + timeout_ms;
+    int rc = connect(fd, res->ai_addr, (socklen_t)res->ai_addrlen);
+    freeaddrinfo(res);
+    if (rc != 0) {
+#ifdef _WIN32
+        int e = WSAGetLastError();
+        if (e != WSAEWOULDBLOCK && e != WSAEINPROGRESS) { close(fd); return -1; }
+#else
+        if (errno != EINPROGRESS && errno != EWOULDBLOCK) { close(fd); return -1; }
+#endif
+        int rem = (int)(deadline - now_ms());
+        if (rem <= 0 || cfnat_poll_single(fd, 1, rem) <= 0) { close(fd); return -1; }
+        int soerr = 0;
+        socklen_t slen = sizeof(soerr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &slen) != 0 || soerr != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+
+    char req[384];
+    int req_len = snprintf(req, sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: curl/8.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        (req_path && req_path[0]) ? req_path : "/", host);
+    size_t sent = 0;
+    while (sent < (size_t)req_len) {
+        int rem = (int)(deadline - now_ms());
+        if (rem <= 0) { close(fd); return -1; }
+        ssize_t n = send(fd, req + sent, (int)((size_t)req_len - sent), MSG_NOSIGNAL);
+        if (n > 0) { sent += (size_t)n; continue; }
+#ifdef _WIN32
+        if (WSAGetLastError() == WSAEWOULDBLOCK) {
+#else
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+#endif
+            if (cfnat_poll_single(fd, 1, rem) <= 0) { close(fd); return -1; }
+            continue;
+        }
+        close(fd);
+        return -1;
+    }
+
+    size_t got = 0;
+    while (got + 1 < out_sz) {
+        int rem = (int)(deadline - now_ms());
+        if (rem <= 0) break;
+        int pr = cfnat_poll_single(fd, 0, rem);
+        if (pr <= 0) break;
+        ssize_t n = recv(fd, out + got, (int)(out_sz - 1 - got), 0);
+        if (n > 0) { got += (size_t)n; continue; }
+        if (n == 0) break;
+#ifdef _WIN32
+        if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+#else
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+#endif
+        break;
+    }
+    close(fd);
+    out[got] = '\0';
+    return (got > 0) ? 0 : -1;
+}
+
+static void apply_isp_prefix_to_hotpools(void) {
+    if (!g_isp_prefix[0]) return;
+    snprintf(g_hp_v4_tcp.path, sizeof(g_hp_v4_tcp.path), "%s-ips-hotpool-v4.txt", g_isp_prefix);
+    snprintf(g_hp_v6_tcp.path, sizeof(g_hp_v6_tcp.path), "%s-ips-hotpool-v6.txt", g_isp_prefix);
+    snprintf(g_hp_v4_udp.path, sizeof(g_hp_v4_udp.path), "%s-ips-hotpool-v4-udp.txt", g_isp_prefix);
+    snprintf(g_hp_v6_udp.path, sizeof(g_hp_v6_udp.path), "%s-ips-hotpool-v6-udp.txt", g_isp_prefix);
+}
+
+static void init_isp_prefix(const Config *c) {
+    g_isp_prefix[0] = '\0';
+    if (!c || !strcmp(c->isp_mode, "off")) return;
+    if (!strcmp(c->isp_mode, "cm") || !strcmp(c->isp_mode, "ct") || !strcmp(c->isp_mode, "cu")) {
+        snprintf(g_isp_prefix, sizeof(g_isp_prefix), "%s", c->isp_mode);
+        apply_isp_prefix_to_hotpools();
+        return;
+    }
+    /* auto: 仅测一次 IPv4 HTTP/80 出口，识别国内三大运营商 (cm/ct/cu)，其余回退默认无前缀 */
+    static const char *const hosts[2] = { "cip.cc", "myip.ipip.net" };
+    char resp[2048];
+    for (int i = 0; i < 2; i++) {
+        if (http_get_ipv4_80(hosts[i], "/", resp, sizeof(resp), 1500) == 0) {
+            const char *body = strstr(resp, "\r\n\r\n");
+            const char *isp = classify_isp_from_text(body ? (body + 4) : resp);
+            if (isp[0]) {
+                snprintf(g_isp_prefix, sizeof(g_isp_prefix), "%s", isp);
+                apply_isp_prefix_to_hotpools();
+                log_msg("已识别当前 IPv4 出口运营商: %s (来源: http://%s)，热库与缓存将按 %s-* 前缀隔离存储",
+                        g_isp_prefix, hosts[i], g_isp_prefix);
+                return;
+            }
+        }
+    }
+    debug_msg("未识别到 cm/ct/cu 运营商出口，沿用默认无前缀热库与缓存");
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     init_windows_console_utf8();
@@ -11645,13 +12254,14 @@ int main(int argc, char **argv) {
     }
 #endif
     parse_args(&g_cfg, argc, argv);
-    log_current_config(&g_cfg);
     if (validate_bind_interface(&g_cfg) != 0) {
 #ifdef _WIN32
         WSACleanup();
 #endif
         return 1;
     }
+    init_isp_prefix(&g_cfg);
+    log_current_config(&g_cfg);
     install_signals();
     if (g_cfg.bind_if[0]) log_msg("出站连接绑定网络接口: %s", g_cfg.bind_if);
     CarrierListenSpec *carrier_specs = nullptr;
