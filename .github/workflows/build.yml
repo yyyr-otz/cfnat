@@ -31,7 +31,7 @@ env:
   ZIG_VERSION: 0.15.1
   FREEBSD_VER: 14.5-RELEASE
   UPX_VERSION: 5.3.0
-  XWIN_VERSION: 0.6.5
+  XWIN_VERSION: 0.10.0
 
 jobs:
   build-all:
@@ -229,7 +229,7 @@ jobs:
             else
               echo "⬇️ Fetching Windows SDK & CRT via xwin ${XWIN_VERSION} ..."
               xwin_pkg="xwin-${XWIN_VERSION}-${zig_arch}-unknown-linux-musl"
-              "${CURL_SAFE[@]}" "https://github.com/JakeShadle/xwin/releases/download/${XWIN_VERSION}/${xwin_pkg}.tar.gz" -o /tmp/xwin.tar.gz
+              "${CURL_SAFE[@]}" "https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/${xwin_pkg}.tar.gz" -o /tmp/xwin.tar.gz
               tar -xzf /tmp/xwin.tar.gz -C /tmp
               "/tmp/${xwin_pkg}/xwin" --accept-license --arch x86_64,aarch64 splat --output /tmp/xwin-sdk
               rm -rf /tmp/xwin.tar.gz "/tmp/${xwin_pkg}"
