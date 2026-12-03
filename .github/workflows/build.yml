@@ -361,7 +361,7 @@ jobs:
             ZIG_LIBC="$libc_cfg" \
             ZIG_LOCAL_CACHE_DIR="/tmp/zig-cache/${name}/local" \
             ZIG_GLOBAL_CACHE_DIR="/tmp/zig-cache/global" \
-            zig cc -target "$target" -O2 -pipe -std=c23 -Wall -Wextra -Wno-unused-parameter \
+            zig cc -target "$target" -O2 -pipe -std=c23 -fno-stack-protector -fno-sanitize=all -Wall -Wextra -Wno-unused-parameter \
               -D_CRT_SECURE_NO_WARNINGS \
               -finput-charset=UTF-8 -fexec-charset=UTF-8 \
               -isystem /tmp/xwin-sdk/sdk/include/um \
