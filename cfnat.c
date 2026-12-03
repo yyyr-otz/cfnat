@@ -3553,7 +3553,11 @@ static int dom_resolve_round(size_t sample_n) {
     }
     if (all_doms.len <= sample_n) {
         for (size_t i = 0; i < pick_n; i++) {
+#ifdef _WIN32
+            job->domains[i] = _strdup(all_doms.items[i]);
+#else
             job->domains[i] = strdup(all_doms.items[i]);
+#endif
         }
     } else {
         size_t *ord = (size_t *)malloc(all_doms.len * sizeof(size_t));
@@ -3567,7 +3571,11 @@ static int dom_resolve_round(size_t sample_n) {
         for (size_t i = 0; i < pick_n; i++) {
             size_t j = i + (size_t)(rand_u64() % (all_doms.len - i));
             size_t tmp = ord[i]; ord[i] = ord[j]; ord[j] = tmp;
+#ifdef _WIN32
+            job->domains[i] = _strdup(all_doms.items[ord[i]]);
+#else
             job->domains[i] = strdup(all_doms.items[ord[i]]);
+#endif
         }
         free(ord);
     }
@@ -3614,7 +3622,11 @@ static int dom_resolve_round(size_t sample_n) {
     job->total_workers = spawned;
     if (spawned > 0) {
         struct timespec ts;
+#ifdef _WIN32
         timespec_get(&ts, TIME_UTC);
+#else
+        clock_gettime(CLOCK_REALTIME, &ts);
+#endif
         ts.tv_sec += DOM_RESOLVE_SOFT_TIMEOUT_MS / 1000;
         ts.tv_nsec += (DOM_RESOLVE_SOFT_TIMEOUT_MS % 1000) * 1000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
@@ -12173,7 +12185,11 @@ static int http_get_ipv4_80(const char *host, const char *req_path, char *out, s
     while (sent < (size_t)req_len) {
         int rem = (int)(deadline - now_ms());
         if (rem <= 0) { close(fd); return -1; }
+#ifdef MSG_NOSIGNAL
         ssize_t n = send(fd, req + sent, (int)((size_t)req_len - sent), MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, req + sent, (int)((size_t)req_len - sent), 0);
+#endif
         if (n > 0) { sent += (size_t)n; continue; }
 #ifdef _WIN32
         if (WSAGetLastError() == WSAEWOULDBLOCK) {
