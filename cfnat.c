@@ -1133,7 +1133,11 @@ static int cfnat_printf(const char *fmt, ...) {
 #endif
 
 static void init_windows_console_utf8(void) {
-    setlocale(LC_ALL, "");
+    /* 严禁在 MSVC UCRT 下使用 setlocale(LC_ALL, "")：中文 Windows 会切到 CP936(GBK)，
+     * 导致 UTF-8 格式串尾部奇数字节被 vsnprintf 误判为截断铅字节并触发 0xC0000409 (__fastfail)。 */
+    if (!setlocale(LC_ALL, ".UTF8")) {
+        setlocale(LC_ALL, "C");
+    }
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
