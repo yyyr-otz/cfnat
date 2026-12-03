@@ -376,11 +376,18 @@ jobs:
             local crt_flags=()
             # 编译阶段只关心 CRT 宏（/MT => _MT；/MD => _MT + _DLL）与链接库名单
             local crt_macros=(-D_MT)
+            # 注意 /MT 与 /MD 用的是「两套不同的 UCRT / VCRUNTIME 库」，混用会报 duplicate symbol：
+            #   /MT（静态 CRT）→ libcmt.lib + libucrt.lib + libvcruntime.lib （crt/lib/<arch>，实定义）
+            #   /MD（动态 CRT）→ msvcrt.lib + ucrt.lib + vcruntime.lib
+            #                    其中 ucrt.lib 是 Windows SDK 的 import library（sdk/lib/ucrt/<arch>），
+            #                    绝不能用 libucrt.lib —— 它与 msvcrt.lib 同时定义 malloc/free/exit/
+            #                    _errno/__acrt_iob_func/_get_osfhandle 等，lld-link 会直接报
+            #                    "duplicate symbol: malloc" 并失败（这就是 -msvc-crt 两个目标回落的原因）。
             local crt_libs=(libcmt.lib libucrt.lib libvcruntime.lib)
             if [ "$crt_mode" = "dynamic" ]; then
               crt_flags=(-dynamic -D_DLL)
               crt_macros=(-D_MT -D_DLL)
-              crt_libs=(msvcrt.lib libucrt.lib libvcruntime.lib)
+              crt_libs=(msvcrt.lib ucrt.lib vcruntime.lib)
             else
               crt_flags=(-static)
             fi
