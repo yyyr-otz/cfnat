@@ -161,7 +161,14 @@ cfnat C 版做四件事：
   - 平时正常转发**零发包**；仅当启动缓存快检全灭或运行中候选池全失效时，按协议栈自动对写死的公网哨兵执行 TCPing `443` 探测（IPv4：`223.5.5.5:443`；IPv6：`2400:3200::1:443`）。
   - 一旦对应栈的哨兵无响应，立即按栈独立冻结热库扣分/淘汰、保留现有 `*-cache-*.txt` 不覆写，并暂停健康检查误扣；随后以 `10s → 20s → 30s` 轻量轮询哨兵，网络或校园网认证恢复后自动解除冻结并无损重建候选池。
 
-### 9. IPv4 惰性二分扫描、IPv6 全前缀智能切分、百度抗 Fake-IP 解析与原子树状日志
+### 9. Top-K 多 IP 负载均衡、原地单槽替换与 14 空格两级树状原子日志
+- 支持 `-balance` 与各栈独立开关（`-v4-balance`、`-v6-balance`、`-baidu-balance`/`-bd-balance`、`-cfd-balance`），在 `balance >= 2` 时启用平权调度：TCP/H2 与 UDP/H3 健康检查对所有槽位一视同仁，单槽故障时直接原地精准替换新优 IP，避免整组重排丢弃低延迟节点，并以 14 个半角空格对齐输出两级树状原子日志。
+
+### 10. 优选域名种子 (`doms.txt`) 与运营商出海前缀隔离 (`-isp`)
+- **优选域名自动抽检**：运行目录存在 `doms.txt` 时，启动与后台全局重扫自动随机抽检 `ipnum` 个域名，16 线程并发调系统 `getaddrinfo()`（3 秒软超时防卡死、双栈共享 10 秒解析窗口），按地址族分流注入对应热库并优先参测排序，仅在 QUIC 候选不足时按需裂变。
+- **运营商热库/缓存隔离**：默认通过原生 IPv4 HTTP/80（`cip.cc` / `myip.ipip.net`）单次探测真实出海运营商，自动按 `cm-` / `ct-` / `cu-` 前缀隔离热库与缓存文件，避免移动/电信/联通切换网络时互相污染。
+
+### 11. IPv4 惰性二分扫描、IPv6 全前缀智能切分、百度抗 Fake-IP 解析与原子树状日志
 - **IPv4 顺序模式 $O(1)$ 内存扫描**：关闭随机抽样（`-random=false`）时基于 CIDR 前缀和与二分定位惰性生成 IP，零全量展开内存开销，适配小内存软路由。
 - **IPv6 全前缀智能切分与混合清单识别**：支持 `-v6-split` 扩展至 **`1` ~ `128`**（默认 `54`），`ips-v6.txt` 可混排任意完整 IPv6（含压缩/`[ip]`/`/128`）与每行不同前缀的子网；完整 IP 直接测优，文件子网小于参数子网（如参数 `/50`、文件 `/64`）时按文件子网展开，单行切分超 `1024` 自动按高 10 位分层封顶防 OOM，统一展开为 8 段完整 16 进制格式。
 - **百度前置抗 Fake-IP 解析池**：支持 `auto` / `udp://` / `doh://` 解析器绕过本地 Fake-IP，内置 5 秒原子缓存最优代理节点，单节点失败自动换节点重试。
@@ -312,7 +319,9 @@ journalctl --output cat -f -u cfnat
 | `-random` / `-v4-random` / `-v6-random` | 是否按 CIDR 随机抽样生成候选 IP | `true` |
 | `-v4-url` / `-v6-url` | 自定义云端优选源 URL（支持带参数订阅链接）。拉取并校验后**以观察期（`hits=1`）注入本地热库**，**绝不覆盖官方 `ips-v4.txt` / `ips-v6.txt`**；支持混排标准 CIDR、`ip:port#备注`、`[v6]:port#备注`、CSV 与非 IP 说明行（自动去 BOM、跳过非 IP 行并 O(1) 去重）。 | 不启用（仅用官方底座+本地热库） |
 | `-update` / `-v4-update` / `-v6-update` | 云端外援源同步策略（支持全局统一 `-update` 与 `-v4-`/`-v6-` 覆盖）：`0`/`false` 仅热库为空时拉取；`1`/`true` 每次启动拉取；`*m`/`*h`/`*d`（如 `60m`、`6h`）按热库头部的独立同步时间戳超期自动拉取。**注：显式指定 `-v4-url`/`-v6-url` 且未关闭时默认 `true`；有新源时仍优先快检本地缓存秒启转发，再后台异步从热库无感刷新（内容无变化则不触发后台刷新）。** | `false`（指定 URL 时默认 `true`） |
-| `-to-cidr` / `-v4-to-cidr` / `-v6-to-cidr` | 是否将列表中的单 IP（含 `/32`、`/128`）转换为网段并去重后再抽样/展开：`0`/`false` 关闭（直测原 IP，适配含反代 IP 清单）；`1`/`true` 转为默认 `/24`（v4）或 `/64`（v6）；`-v4-to-cidr`/`-v6-to-cidr` 还支持自定义前缀（如 `24`、`64`、`48`）。原有更宽 CIDR 保持不变。 | `false` |
+| `-balance` / `-v4-balance` / `-v6-balance` / `-baidu-balance`（`-bd-balance`） / `-cfd-balance` | Top-K 多 IP 负载均衡槽位数（`0`/`1` 为单 IP 主备，`2`~`16` 开启多槽平权调度与原地单槽精准替换）。 | `0` |
+| `-to-cidr` / `-v4-to-cidr` / `-v6-to-cidr` / `-dom-to-cidr` | 是否将列表中的单 IP（含 `/32`、`/128`）转换为网段并去重后再抽样/展开：`0`/`false` 关闭；`1`/`true` 转为默认 `/24`（v4）或 `/64`（v6）；支持自定义前缀（如 `24`、`64`、`48`）。`-dom-to-cidr` 默认共用 `-to-cidr`，用于控制 `doms.txt` 解析出的 IP 是否转网段。 | `false` |
+| `-isp` | 运营商热库/缓存前缀隔离模式：`auto`（启动时单次 IPv4 HTTP/80 探测 `cm`/`ct`/`cu`，其余无前缀）、`cm`（移动）、`ct`（电信）、`cu`（联通）、`off`（关闭隔离）。 | `auto` |
 | `-v6-split` | IPv6 子网切分前缀掩码（支持 **`1` ~ `128`**，可带或不带 `/`）。完整 IPv6（含压缩/`[ip]`/`/128`）直接测优；文件某行子网小于参数子网（如参数 `/50`、文件 `/64`）时按该行文件子网展开；文件子网更大时按参数切分（`/128` 可精确枚举小段全部 IP，单行上限 `1024` 分层采样防 OOM）。**默认 `54`**。 | `54` |
 | `-baidu-resolver` | 针对 Fake-IP 的百度解析方式: `auto` / `udp://` / `doh://` | `auto` |
 | `-bind-if` | 绑定出站物理网卡 (如 `eth0`、`en0`) | 留空使用默认路由 |
@@ -376,9 +385,8 @@ journalctl --output cat -f -u cfnat
 
 ## 构建与 GitHub Actions 发布
 
-工作流文件位于 `.github/workflows/build.yml`，采用 **双 Job 并行直传（零合并中转）** 架构，全平台构建启用 `-Os` + `-flto`（RISC-V64 与 ARMv5 除外）+ 分节死代码回收 + 去展开表 + 完整符号剥离：
-- **`build-macos`（`macos-latest`）**：4 路并发构建 `darwin-amd64`、`darwin-arm64`、`android-arm64`、`android-amd64`，率先完成后直接通过 `gh release` 创建 Tag/Release 并上传产物。
-- **`build-ubuntu`（`ubuntu-latest`）**：并发构建全部 14 个 Linux 架构（静态版 + `-musl` 动态版）、`windows-amd64/arm64`、`freebsd-amd64/arm64` 以及 32 位 MIPS/MIPSEL 的 UPX 压缩版，完成后直接追加上传至同一个 Release，与 `build-macos` 完全并行互不等待。
+工作流文件位于 `.github/workflows/build.yml`，采用 **单 Job (`ubuntu-latest`) + Zig + Android NDK + xwin** 全平台并发直传架构，全平台启用 `-Os`、`-ffunction-sections -fdata-sections`、去展开表与符号剥离，Windows MSVC 产物额外支持 `lld-link` `/OPT:REF,/OPT:ICF` 死代码与同体折叠回收：
+- **覆盖目标**：macOS（`darwin-amd64/arm64`）、Android NDK（`android-arm64/amd64`）、FreeBSD（`freebsd-amd64/arm64`）、Windows GNU 静态版（`windows-amd64/arm64`）、Windows 原生 MSVC 静态版（`windows-amd64-msvc/arm64-msvc`）与动态 CRT 版（`windows-amd64-msvc-crt/arm64-msvc-crt`），以及 28 个 Linux 静态 / `-musl` 动态架构（含 32 位 MIPS/MIPSEL UPX 压缩版）。
 - **触发方式与自定义目标过滤**：
   - **推送 Tag 发布**：推送形如 `v*` 的标签时自动执行全量构建并发布 GitHub Release（GitHub 自动计算每个附件的 SHA-256）。
   - **手动网页触发（Run workflow）**：
