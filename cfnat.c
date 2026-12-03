@@ -1,12 +1,5 @@
-#ifndef CFNAT_ENABLE_CFD
-#define CFNAT_ENABLE_CFD 1
-#endif
 #ifndef CFNAT_VERSION
-#if CFNAT_ENABLE_CFD
-#define CFNAT_VERSION "0.3.0"
-#else
-#define CFNAT_VERSION "0.2.2"
-#endif
+#define CFNAT_VERSION "0.3.1"
 #endif
 
 /* =========================================================================
@@ -78,6 +71,9 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
@@ -85,6 +81,7 @@
 #include <wininet.h>
 #include <io.h>
 #include <locale.h>
+#include <process.h>
 #else
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -101,7 +98,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#if !defined(_WIN32) || defined(__MINGW32__) || defined(__MINGW64__)
 #include <pthread.h>
+#include <strings.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -110,9 +110,104 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+
+#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__MINGW64__)
+/* MSVC / Windows SDK 原生兼容层 (免 MinGW winpthreads 与 POSIX 头文件) */
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+typedef SSIZE_T ssize_t;
+#define strtok_r strtok_s
+static inline struct tm *cfnat_localtime_r(const time_t *t, struct tm *out) {
+    return (localtime_s(out, t) == 0) ? out : nullptr;
+}
+#define localtime_r cfnat_localtime_r
+
+typedef HANDLE pthread_t;
+typedef struct { SRWLOCK lock; } pthread_mutex_t;
+typedef struct { CONDITION_VARIABLE cv; } pthread_cond_t;
+typedef struct { size_t stack_size; } pthread_attr_t;
+#define PTHREAD_MUTEX_INITIALIZER { SRWLOCK_INIT }
+
+static inline int pthread_mutex_init(pthread_mutex_t *m, const void *attr) {
+    (void)attr;
+    InitializeSRWLock(&m->lock);
+    return 0;
+}
+static inline int pthread_mutex_destroy(pthread_mutex_t *m) { (void)m; return 0; }
+static inline int pthread_mutex_lock(pthread_mutex_t *m) { AcquireSRWLockExclusive(&m->lock); return 0; }
+static inline int pthread_mutex_unlock(pthread_mutex_t *m) { ReleaseSRWLockExclusive(&m->lock); return 0; }
+
+static inline int pthread_cond_init(pthread_cond_t *c, const void *attr) {
+    (void)attr;
+    InitializeConditionVariable(&c->cv);
+    return 0;
+}
+static inline int pthread_cond_destroy(pthread_cond_t *c) { (void)c; return 0; }
+static inline int pthread_cond_signal(pthread_cond_t *c) { WakeConditionVariable(&c->cv); return 0; }
+static inline int pthread_cond_broadcast(pthread_cond_t *c) { WakeAllConditionVariable(&c->cv); return 0; }
+static inline int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abstime) {
+    DWORD timeout_ms = INFINITE;
+    if (abstime) {
+        struct timespec now_ts;
+        timespec_get(&now_ts, TIME_UTC);
+        long long diff_ms = (long long)(abstime->tv_sec - now_ts.tv_sec) * 1000LL +
+                            (long long)(abstime->tv_nsec - now_ts.tv_nsec) / 1000000LL;
+        timeout_ms = (diff_ms > 0) ? (DWORD)diff_ms : 0U;
+    }
+    if (!SleepConditionVariableSRW(&c->cv, &m->lock, timeout_ms, 0)) {
+        return (GetLastError() == ERROR_TIMEOUT) ? ETIMEDOUT : EINVAL;
+    }
+    return 0;
+}
+
+static inline int pthread_attr_init(pthread_attr_t *a) { a->stack_size = 0; return 0; }
+static inline int pthread_attr_destroy(pthread_attr_t *a) { (void)a; return 0; }
+static inline int pthread_attr_setstacksize(pthread_attr_t *a, size_t sz) { a->stack_size = sz; return 0; }
+
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+} CfnatWinThreadStart;
+
+static unsigned __stdcall cfnat_win_thread_trampoline(void *p) {
+    CfnatWinThreadStart *st = (CfnatWinThreadStart *)p;
+    void *(*fn)(void *) = st->fn;
+    void *arg = st->arg;
+    free(st);
+    (void)fn(arg);
+    return 0;
+}
+
+static inline int pthread_create(pthread_t *tid, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    CfnatWinThreadStart *st = (CfnatWinThreadStart *)malloc(sizeof(CfnatWinThreadStart));
+    if (!st) return ENOMEM;
+    st->fn = fn;
+    st->arg = arg;
+    unsigned stack_sz = (attr && attr->stack_size > 0) ? (unsigned)attr->stack_size : 0U;
+    uintptr_t h = _beginthreadex(nullptr, stack_sz, cfnat_win_thread_trampoline, st, 0, nullptr);
+    if (h == 0) {
+        free(st);
+        return errno ? errno : EAGAIN;
+    }
+    *tid = (HANDLE)h;
+    return 0;
+}
+static inline int pthread_join(pthread_t tid, void **retval) {
+    (void)retval;
+    if (tid) {
+        WaitForSingleObject(tid, INFINITE);
+        CloseHandle(tid);
+    }
+    return 0;
+}
+static inline int pthread_detach(pthread_t tid) {
+    if (tid) CloseHandle(tid);
+    return 0;
+}
+#endif
 
 #ifdef _WIN32
 #define close closesocket
@@ -293,7 +388,6 @@ static const char *LOC_URLS[] = {
     nullptr
 };
 
-#if CFNAT_ENABLE_CFD
 /* Cloudflare Tunnel (Argo / cloudflared) 官方固定 80 个边缘节点 IP (:7844) */
 static const char *CFD_BUILTIN_V4_IPS[] = {
     "198.41.192.7", "198.41.192.27", "198.41.192.37", "198.41.192.47", "198.41.192.57",
@@ -318,7 +412,6 @@ static const char *CFD_BUILTIN_V6_IPS[] = {
     "2606:4700:a9::6", "2606:4700:a9::7", "2606:4700:a9::8", "2606:4700:a9::9", "2606:4700:a9::10",
     nullptr
 };
-#endif
 #if CFNAT_IS_C23
 typedef enum : uint8_t {
     LOG_SILENT = 0,
@@ -359,6 +452,7 @@ typedef struct {
     int is_cfd;               /* 1=Cloudflare Tunnel (Argo :7844) 优选模式 */
     int cfd_ips;              /* 4 / 6 / 46 (双栈) */
     char cfd_file[256];       /* 自定义 Argo IP 列表文件 */
+    int balance;              /* Top-K 多 IP 负载均衡槽位数 (<=1 关闭, >=2 开启, 上限 16) */
 } ProfileConfig;
 
 typedef struct {
@@ -389,6 +483,7 @@ typedef struct {
     int cfd_mode;             /* scan_ips 内部标志: 1=纯 TCPing :7844 (跳过 :80 / TLS SNI) */
     int cfd_ips;              /* -cfd-ips=4|6|46 (默认 46) */
     char cfd_file[256];       /* -cfd-file=FILE */
+    int balance;              /* 全局默认 Top-K 负载均衡槽位数 (0=关闭) */
     ProfileConfig prof_v4;
     ProfileConfig prof_v6;
     ProfileConfig prof_baidu;
@@ -803,6 +898,8 @@ struct BaiduProxyPool {
     cf_a64_t cached_at_ms;
 };
 
+#define MAX_BALANCE_SLOTS 16
+
 typedef struct {
     Result *items;
     size_t len;
@@ -816,6 +913,10 @@ typedef struct {
     pthread_mutex_t mu;
     atomic_int cache_valid;   /* P0-1: 1=当前 IP 可直接使用，0=需要重新选择 */
     atomic_int switch_lock;   /* P1-3: 防止并发切换竞争导致 current_index 乱序与抖动 */
+    size_t bal_slots[MAX_BALANCE_SLOTS]; /* Top-K 活跃槽位对应的 items[] 索引 */
+    int bal_active[MAX_BALANCE_SLOTS];   /* 各槽位当前活跃连接/会话数 */
+    int bal_count;                       /* 当前生效槽位数 (0=单IP模式, 1..MAX_BALANCE_SLOTS) */
+    atomic_uint bal_rr;                  /* 同活跃数平局时的轮询游标 */
 } CandidatePool;
 
 typedef struct {
@@ -1440,11 +1541,9 @@ static void usage(const char *p) {
     printf("  -v4-listen[=addr]         开启 IPv4 本地监听地址 (默认 0.0.0.0:4443)\n");
     printf("  -v6-listen[=addr]         开启 IPv6 本地监听地址 (默认 [::]:6443)\n");
     printf("  -baidu-listen[=addr]      开启百度前置本地监听地址 (默认 0.0.0.0:5444)\n");
-#if CFNAT_ENABLE_CFD
     printf("  -cfd[=addr], -argo[=addr] 开启 Cloudflare Tunnel (Argo :7844) 优选监听 (默认 127.0.0.1:7844)\n");
     printf("  -cfd-ips=4|6|46           Argo 优选 IP 协议栈筛选 (default 46: 双栈 80 个官方节点)\n");
     printf("  -cfd-file=FILE            自定义 Argo IP 列表文件 (覆盖内置 80 个官方节点)\n");
-#endif
     printf("  -direct-listen=value      兼容旧参数: 直连优选监听地址 (默认 IPv4: 4443，指定 -ips=6 为 6443)\n");
     printf("  -baidu-resolver=value     Fake-IP 时百度域名解析器: auto | udp://IP | doh://IP/path?host=HOST\n");
     printf("  -colo=value               数据中心筛选 (支持反选: -HKG, ^HKG, !HKG)\n");
@@ -1465,6 +1564,7 @@ static void usage(const char *p) {
     printf("  -health-log=value         健康状态行(debug 级明细)输出间隔秒数，0=关闭 (default 60)\n");
     printf("  -h3-client[=bool]         H3 探测启用真实 QUIC v1 Initial (TLS 1.3 ClientHello) 模拟 (default false)\n");
     printf("  -h2[=bool] / -h3[=bool]   启用或关闭 H2(TCP) / H3(UDP) 协议，支持 -v4-/-v6-/-baidu- 前缀 (default true)\n");
+    printf("  -balance=value            Top-K 多 IP 负载均衡槽位数 (<=1 单IP主备, >=2 开启, 上限 %d; 支持 -v4-/-v6-/-baidu-/-cfd- 前缀)\n", MAX_BALANCE_SLOTS);
     printf("  -v4-url  / -v6-url               自定义云端优选源 URL (注入本地热库观察期，绝不覆盖官方 ips-v*.txt)\n");
     printf("  -update / -v4-update / -v6-update 云端源更新策略: 0/false | 1/true(每次启动) | *m/*h/*d(按热库同步时间戳)\n");
     printf("  -to-cidr / -v4-to-cidr / -v6-to-cidr 单 IP 转 CIDR 并去重: 0/false | 1/true(/24或/64) | 自定义前缀\n");
@@ -1580,6 +1680,7 @@ static void cfg_defaults(Config *c) {
     c->cli_mode = 0;
     c->cfd_mode = 0;
     c->cfd_ips = 46;
+    c->balance = 0;
     c->log_level = LOG_INFO;
 }
 
@@ -1610,6 +1711,7 @@ static void parse_args(Config *c, int argc, char **argv) {
     int v4_code = -1, v6_code = -1, baidu_code = -1; /* -1 表示未指定专属 */
     int v4_random = -1, v6_random = -1;
     int v4_h2 = -1, v4_h3 = -1, v6_h2 = -1, v6_h3 = -1, baidu_h2 = -1, baidu_h3 = -1;
+    int v4_balance = -1, v6_balance = -1, baidu_balance = -1, cfd_balance = -1;
     int v6_split_val = -1;
     char v4_url[512] = {0}, v6_url[512] = {0};
     int has_g_upd = 0, g_upd_mode = 0; long g_upd_sec = 0;
@@ -1672,7 +1774,6 @@ static void parse_args(Config *c, int argc, char **argv) {
             format_listen_endpoint(val, 5444, "0.0.0.0", baidu_listen_val, sizeof(baidu_listen_val));
             int dup = 0; for (int k = 0; k < c->listen_order_len; k++) if (c->listen_order[k] == 3) dup = 1;
             if (!dup && c->listen_order_len < 3) c->listen_order[c->listen_order_len++] = 3;
-#if CFNAT_ENABLE_CFD
         } else if (!strcmp(key, "cfd") || !strcmp(key, "argo") || !strcmp(key, "cfd-listen")) {
             has_cfd_listen = 1;
             format_listen_endpoint(val, 7844, "127.0.0.1", cfd_listen_val, sizeof(cfd_listen_val));
@@ -1700,7 +1801,6 @@ static void parse_args(Config *c, int argc, char **argv) {
             cfd_h2 = parse_bool(val);
         } else if (!strcmp(key, "cfd-h3")) {
             cfd_h3 = parse_bool(val);
-#endif
         } else if (!strcmp(key, "direct-listen") && val) {
             snprintf(c->direct_listen, sizeof(c->direct_listen), "%s", val);
             int kind = (c->ips_type == 6) ? 2 : 1;
@@ -1781,7 +1881,27 @@ static void parse_args(Config *c, int argc, char **argv) {
         else if (!strcmp(key, "health-log") && val) c->health_log = atoi(val);
         else if (!strcmp(key, "h3-client")) c->h3_client = parse_bool(val);
         else if (!strcmp(key, "h2")) c->enable_h2 = parse_bool(val);
-        else if (!strcmp(key, "h3")) c->enable_h3 = parse_bool(val);
+        else if (!strcmp(key, "balance")) {
+            c->balance = val ? atoi(val) : 0;
+            if (c->balance < 0) c->balance = 0;
+            if (c->balance > MAX_BALANCE_SLOTS) c->balance = MAX_BALANCE_SLOTS;
+        } else if (!strcmp(key, "v4-balance")) {
+            v4_balance = val ? atoi(val) : 0;
+            if (v4_balance < 0) v4_balance = 0;
+            if (v4_balance > MAX_BALANCE_SLOTS) v4_balance = MAX_BALANCE_SLOTS;
+        } else if (!strcmp(key, "v6-balance")) {
+            v6_balance = val ? atoi(val) : 0;
+            if (v6_balance < 0) v6_balance = 0;
+            if (v6_balance > MAX_BALANCE_SLOTS) v6_balance = MAX_BALANCE_SLOTS;
+        } else if (!strcmp(key, "baidu-balance")) {
+            baidu_balance = val ? atoi(val) : 0;
+            if (baidu_balance < 0) baidu_balance = 0;
+            if (baidu_balance > MAX_BALANCE_SLOTS) baidu_balance = MAX_BALANCE_SLOTS;
+        } else if (!strcmp(key, "cfd-balance")) {
+            cfd_balance = val ? atoi(val) : 0;
+            if (cfd_balance < 0) cfd_balance = 0;
+            if (cfd_balance > MAX_BALANCE_SLOTS) cfd_balance = MAX_BALANCE_SLOTS;
+        } else if (!strcmp(key, "h3")) c->enable_h3 = parse_bool(val);
         else if (!strcmp(key, "v4-h2")) v4_h2 = parse_bool(val);
         else if (!strcmp(key, "v4-h3")) v4_h3 = parse_bool(val);
         else if (!strcmp(key, "v6-h2")) v6_h2 = parse_bool(val);
@@ -1950,6 +2070,7 @@ static void parse_args(Config *c, int argc, char **argv) {
         }
     }
     c->prof_v4.use_baidu_proxy = 0;
+    c->prof_v4.balance = (v4_balance >= 0) ? v4_balance : c->balance;
 
     /* 初始化 prof_v6 */
     c->prof_v6.enabled = has_v6_listen;
@@ -1985,6 +2106,7 @@ static void parse_args(Config *c, int argc, char **argv) {
         }
     }
     c->prof_v6.use_baidu_proxy = 0;
+    c->prof_v6.balance = (v6_balance >= 0) ? v6_balance : c->balance;
 
     /* 初始化 prof_baidu */
     c->prof_baidu.enabled = has_baidu_listen;
@@ -2005,6 +2127,7 @@ static void parse_args(Config *c, int argc, char **argv) {
     c->prof_baidu.use_baidu_proxy = 1;
     c->prof_baidu.enable_h2 = (baidu_h2 >= 0) ? baidu_h2 : c->enable_h2;
     c->prof_baidu.enable_h3 = (baidu_h3 >= 0) ? baidu_h3 : c->enable_h3;
+    c->prof_baidu.balance = (baidu_balance >= 0) ? baidu_balance : c->balance;
     /* 初始化 prof_cfd (Cloudflare Tunnel / Argo :7844 优选) */
     c->prof_cfd.enabled = has_cfd_listen;
     c->prof_cfd.is_cfd = 1;
@@ -2024,6 +2147,7 @@ static void parse_args(Config *c, int argc, char **argv) {
     c->prof_cfd.use_baidu_proxy = 0;
     c->prof_cfd.enable_h2 = (cfd_h2 >= 0) ? cfd_h2 : c->enable_h2;
     c->prof_cfd.enable_h3 = (cfd_h3 >= 0) ? cfd_h3 : c->enable_h3;
+    c->prof_cfd.balance = (cfd_balance >= 0) ? cfd_balance : c->balance;
 
     if (has_baidu_listen) c->use_baidu_proxy = 1;
     if ((c->prof_v4.enabled && !c->prof_v4.enable_h2 && !c->prof_v4.enable_h3) ||
@@ -2044,7 +2168,9 @@ static void log_current_config(const Config *c) {
         log_msg("    并发扫描线程: %d | 延迟上限: %d ms | 候选IP保留: %d", c->prof_v4.task, c->prof_v4.delay_ms, c->prof_v4.ipnum);
         log_msg("    状态码校验 (-code): %s", c->prof_v4.code > 0 ? "启用" : "未启用 (仅测连通性)");
         if (c->prof_v4.code > 0) log_msg("    期望状态码: %d (域名: %s)", c->prof_v4.code, c->prof_v4.domain);
-        log_msg("    数据中心筛选: %s", c->prof_v4.colo[0] ? c->prof_v4.colo : "(不限)");
+        log_msg("    数据中心筛选: %s | 负载均衡: %s", c->prof_v4.colo[0] ? c->prof_v4.colo : "(不限)",
+                c->prof_v4.balance >= 2 ? "Top-K 已启用" : "单IP主备");
+        if (c->prof_v4.balance >= 2) log_msg("    Top-K 槽位数 (-v4-balance): %d", c->prof_v4.balance);
     } else {
         log_msg("  [IPv4 转发实例] 未启用");
     }
@@ -2057,7 +2183,9 @@ static void log_current_config(const Config *c) {
         log_msg("    IPv6 子网切分 (-v6-split): /%d (单行上限 1024 样本，文件子网更小或完整 IP 按原粒度)", c->prof_v6.v6_split);
         log_msg("    状态码校验 (-code): %s", c->prof_v6.code > 0 ? "启用" : "未启用 (仅测连通性)");
         if (c->prof_v6.code > 0) log_msg("    期望状态码: %d (域名: %s)", c->prof_v6.code, c->prof_v6.domain);
-        log_msg("    数据中心筛选: %s", c->prof_v6.colo[0] ? c->prof_v6.colo : "(不限)");
+        log_msg("    数据中心筛选: %s | 负载均衡: %s", c->prof_v6.colo[0] ? c->prof_v6.colo : "(不限)",
+                c->prof_v6.balance >= 2 ? "Top-K 已启用" : "单IP主备");
+        if (c->prof_v6.balance >= 2) log_msg("    Top-K 槽位数 (-v6-balance): %d", c->prof_v6.balance);
     } else {
         log_msg("  [IPv6 转发实例] 未启用");
     }
@@ -2074,7 +2202,6 @@ static void log_current_config(const Config *c) {
         log_msg("  [百度前置实例] 未启用");
     }
 
-#if CFNAT_ENABLE_CFD
     if (c->prof_cfd.enabled) {
         log_msg("  [Argo优选实例 (cfd)] 监听地址: %s | 协议: %s", c->prof_cfd.listen_addr,
                 (c->prof_cfd.enable_h2 && c->prof_cfd.enable_h3) ? "H2+H3" : (c->prof_cfd.enable_h2 ? "仅H2" : "仅H3"));
@@ -2086,7 +2213,6 @@ static void log_current_config(const Config *c) {
     } else {
         log_msg("  [Argo优选实例 (cfd)] 未启用");
     }
-#endif
 
     if (!c->prof_v4.enabled && !c->prof_v6.enabled && !c->prof_baidu.enabled && !c->prof_cfd.enabled) {
         log_msg("  [CLI 单次测速模式] IP 类型: IPv%d | 端口: %d | 并发线程: %d | 延迟上限: %d ms",
@@ -5730,7 +5856,10 @@ static int cmp_result(const void *a, const void *b) {
 }
 CFNAT_NODISCARD static int health_check_ip(const char *ip, BaiduProxyPool *proxy_pool);
 CFNAT_NODISCARD static int carrier_health_check_ip(CarrierRuntime *rt, const char *ip);
+static int ip_same_subnet(const char *a, const char *b);
+static void pool_rebuild_balance_slots_locked(CandidatePool *pool, int k, int64_t cur_ms);
 static int carrier_set_current_candidate(CarrierRuntime *rt, size_t idx);
+static void carrier_release_tcp_ip_slot(CarrierRuntime *rt, const char *ip);
 static int carrier_set_current_udp_candidate(CarrierRuntime *rt, size_t idx);
 static void carrier_get_current_udp_ip(CarrierRuntime *rt, char *out, size_t sz);
 static int carrier_switch_next_udp_ip(CarrierRuntime *rt);
@@ -5775,7 +5904,6 @@ static const char *candidate_cache_file_for_profile_udp(const char *mode, int ip
     return ips_type == 6 ? "direct-cache-v6-udp.txt" : "direct-cache-v4-udp.txt";
 }
 
-#if CFNAT_ENABLE_CFD
 static StringList load_cfd_ip_list(int ips_filter, const char *custom_file) {
     StringList list = {0};
     if (custom_file && *custom_file) {
@@ -5838,7 +5966,6 @@ static StringList load_cfd_ip_list(int ips_filter, const char *custom_file) {
     }
     return list;
 }
-#endif
 
 static const char *candidate_cache_file(const char *mode) {
     return candidate_cache_file_for_profile(mode, g_cfg.ips_type);
@@ -6416,6 +6543,60 @@ static size_t hotpool_sample_udp_seeds(int ips_type, size_t max_n, StringList *o
 }
 
 /* P0-H3: 方案C抗QoS多轮QUIC测速引擎（冷却 -> 金丝雀探路 -> 小批次换源端口+节拍 -> 子网裂变循环补齐） */
+static void filter_udp_res_colo(CarrierRuntime *rt, ResultList *udp_res, size_t *filtered_out) {
+    if (!rt || !udp_res || udp_res->len == 0 || rt->spec.is_cfd) return;
+    const char *colo_rule = rt->spec.prof.colo[0] ? rt->spec.prof.colo : g_cfg.colo;
+    int http_port = (rt->spec.prof.http_port > 0) ? rt->spec.prof.http_port : (g_cfg.http_port > 0 ? g_cfg.http_port : 80);
+    const char *dom = (rt->spec.prof.domain[0]) ? rt->spec.prof.domain : g_cfg.domain;
+    char phost[256] = {0}, ppath[256] = {0};
+    parse_domain_and_path(dom, phost, sizeof(phost), ppath, sizeof(ppath));
+    char hreq[512];
+    int hlen = snprintf(hreq, sizeof(hreq),
+                        "HEAD %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
+                        ppath[0] ? ppath : "/", phost[0] ? phost : "cloudflaremirrors.com");
+
+    size_t write_idx = 0;
+    for (size_t ui = 0; ui < udp_res->len && atomic_load(&g_running); ui++) {
+        Result item = udp_res->items[ui];
+        if (!item.data_center[0] || strcmp(item.data_center, "UNK") == 0) {
+            socket_t mfd = dial_target_with_proxy_sa(item.ip, &item.addr,
+                                                     item.addr_len, http_port, 600,
+                                                     rt->spec.use_baidu_proxy == 1 ? rt->proxy_pool : nullptr, nullptr);
+            if (cfnat_socket_valid(mfd)) {
+                char mhdr[2048];
+                int mn = -1;
+                if (hlen > 0 && send_all_timeout(mfd, hreq, (size_t)hlen, 600)) {
+                    mn = recv_headers(mfd, mhdr, sizeof(mhdr), 600);
+                }
+                close(mfd);
+                char colo[MAX_COLO_LEN] = {0};
+                if (mn > 0 && extract_cfray(mhdr, colo, sizeof(colo)) == 0 && colo[0]) {
+                    snprintf(item.data_center, sizeof(item.data_center), "%s", colo);
+                    Location *loc = find_location(colo);
+                    if (loc) {
+                        snprintf(item.region, sizeof(item.region), "%s", loc->region);
+                        snprintf(item.city, sizeof(item.city), "%s", loc->city);
+                    }
+                }
+            }
+        }
+        if (colo_rule[0]) {
+            if (!item.data_center[0] || strcmp(item.data_center, "UNK") == 0 ||
+                !colo_rule_allowed(colo_rule, item.data_center)) {
+                if (filtered_out) (*filtered_out)++;
+                debug_msg("[UDP/H3] [%s] 机房校验剔除节点 %s (实测 colo=%s, 规则=%s)",
+                          carrier_display_name(rt->spec.mode), item.ip,
+                          item.data_center[0] ? item.data_center : "UNK", colo_rule);
+                continue;
+            }
+        }
+        udp_res->items[write_idx++] = item;
+    }
+    if (atomic_load(&g_running)) {
+        udp_res->len = write_idx;
+    }
+}
+
 static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const Result *tcp_results, size_t count, size_t target_ipnum) {
     ResultList udp_res = {0};
     if (!tcp_results || count == 0 || target_ipnum == 0) return udp_res;
@@ -6627,6 +6808,10 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
                         derived_items[derived_count] = (QuicProbeItem){0};
                         derived_items[derived_count].res = *base_seed;
                         snprintf(derived_items[derived_count].res.ip, sizeof(derived_items[derived_count].res.ip), "%s", sibling_ip);
+                        /* 裂变同段 IP 不直接继承父节点 colo，置为 UNK 以便后续真实 CF-RAY 校验 */
+                        snprintf(derived_items[derived_count].res.data_center, sizeof(derived_items[derived_count].res.data_center), "UNK");
+                        snprintf(derived_items[derived_count].res.region, sizeof(derived_items[derived_count].res.region), "Unknown");
+                        snprintf(derived_items[derived_count].res.city, sizeof(derived_items[derived_count].res.city), "Unknown");
                         result_init_addr(&derived_items[derived_count].res);
                         derived_items[derived_count].addr = derived_items[derived_count].res.addr;
                         derived_items[derived_count].addr_len = derived_items[derived_count].res.addr_len;
@@ -6652,6 +6837,17 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
                     round_resp += b_resp;
                 }
 
+                if (round_added > 0 && !rt->spec.is_cfd) {
+                    const char *c_rule = rt->spec.prof.colo[0] ? rt->spec.prof.colo : g_cfg.colo;
+                    if (c_rule[0]) {
+                        size_t dropped = 0;
+                        filter_udp_res_colo(rt, &udp_res, &dropped);
+                        if (dropped > 0) {
+                            log_msg("[UDP/H3] [%s] [子网裂变/第%d轮] 机房校验剔除 %zu 个不匹配 colo(%s) 的裂变节点，当前保留 %zu/%zu",
+                                    carrier_display_name(rt->spec.mode), f_round, dropped, c_rule, udp_res.len, desired_count);
+                        }
+                    }
+                }
                 if (round_added == 0 && round_resp == 0) {
                     break;
                 }
@@ -6663,38 +6859,14 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
     free(probe_items);
     free(tried_ips);
 
-    /* 对仍标为 UNK 的 H3 胜出节点（例如来自独立 UDP 热库的旧段）补采一次 :80 CF-RAY 机房标签 */
+    /* 对仍标为 UNK 的 H3 胜出节点（例如来自独立 UDP 热库或 Stage1/2）补采 :80 CF-RAY 并按 colo 规则过滤 */
     if (udp_res.len > 0 && !rt->spec.is_cfd && atomic_load(&g_running)) {
-        int http_port = (rt->spec.prof.http_port > 0) ? rt->spec.prof.http_port : (g_cfg.http_port > 0 ? g_cfg.http_port : 80);
-        const char *dom = (rt->spec.prof.domain[0]) ? rt->spec.prof.domain : g_cfg.domain;
-        char phost[256] = {0}, ppath[256] = {0};
-        parse_domain_and_path(dom, phost, sizeof(phost), ppath, sizeof(ppath));
-        char hreq[512];
-        int hlen = snprintf(hreq, sizeof(hreq),
-                            "HEAD %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
-                            ppath[0] ? ppath : "/", phost[0] ? phost : "cloudflaremirrors.com");
-        for (size_t ui = 0; ui < udp_res.len && atomic_load(&g_running); ui++) {
-            if (udp_res.items[ui].data_center[0] && strcmp(udp_res.items[ui].data_center, "UNK") != 0) continue;
-            socket_t mfd = dial_target_with_proxy_sa(udp_res.items[ui].ip, &udp_res.items[ui].addr,
-                                                     udp_res.items[ui].addr_len, http_port, 600,
-                                                     rt->spec.use_baidu_proxy == 1 ? rt->proxy_pool : nullptr, nullptr);
-            if (cfnat_socket_valid(mfd)) {
-                char mhdr[2048];
-                int mn = -1;
-                if (hlen > 0 && send_all_timeout(mfd, hreq, (size_t)hlen, 600)) {
-                    mn = recv_headers(mfd, mhdr, sizeof(mhdr), 600);
-                }
-                close(mfd);
-                char colo[MAX_COLO_LEN] = {0};
-                if (mn > 0 && extract_cfray(mhdr, colo, sizeof(colo)) == 0 && colo[0]) {
-                    snprintf(udp_res.items[ui].data_center, sizeof(udp_res.items[ui].data_center), "%s", colo);
-                    Location *loc = find_location(colo);
-                    if (loc) {
-                        snprintf(udp_res.items[ui].region, sizeof(udp_res.items[ui].region), "%s", loc->region);
-                        snprintf(udp_res.items[ui].city, sizeof(udp_res.items[ui].city), "%s", loc->city);
-                    }
-                }
-            }
+        size_t dropped = 0;
+        filter_udp_res_colo(rt, &udp_res, &dropped);
+        if (dropped > 0) {
+            const char *c_rule = rt->spec.prof.colo[0] ? rt->spec.prof.colo : g_cfg.colo;
+            log_msg("[UDP/H3] [%s] 候选机房校验已剔除 %zu 个不符合 colo(%s) 规则的节点",
+                    carrier_display_name(rt->spec.mode), dropped, c_rule);
         }
     }
 
@@ -7694,6 +7866,7 @@ out:
         }
     }
     if (cc->runtime) {
+        carrier_release_tcp_ip_slot(cc->runtime, cc->ip);
         atomic_fetch_sub_explicit(&cc->runtime->active_tcp_conns, 1, memory_order_relaxed);
         cf_a64_store(&cc->runtime->last_tcp_active_ms, close_ms);
     }
@@ -7806,6 +7979,92 @@ CFNAT_NODISCARD static inline int carrier_health_check_ip(CarrierRuntime *rt, co
     return carrier_health_check_ip_level(rt, ip, HC_FULL, nullptr);
 }
 
+static void pool_rebuild_balance_slots_locked(CandidatePool *pool, int k, int64_t cur_ms) {
+    if (!pool || k <= 1 || !pool->items || pool->len == 0) {
+        if (pool) pool->bal_count = 0;
+        return;
+    }
+    int want = (k > MAX_BALANCE_SLOTS) ? MAX_BALANCE_SLOTS : k;
+    if ((size_t)want > pool->len) want = (int)pool->len;
+
+    char old_ips[MAX_BALANCE_SLOTS][MAX_IP_LEN];
+    int old_act[MAX_BALANCE_SLOTS];
+    int old_cnt = pool->bal_count;
+    if (old_cnt > MAX_BALANCE_SLOTS) old_cnt = MAX_BALANCE_SLOTS;
+    for (int i = 0; i < old_cnt; i++) {
+        size_t oidx = pool->bal_slots[i];
+        if (oidx < pool->len) {
+            snprintf(old_ips[i], sizeof(old_ips[i]), "%s", pool->items[oidx].ip);
+            old_act[i] = pool->bal_active[i];
+        } else {
+            old_ips[i][0] = '\0';
+            old_act[i] = 0;
+        }
+    }
+
+    size_t new_slots[MAX_BALANCE_SLOTS];
+    int new_cnt = 0;
+    uint8_t used[256];
+    memset(used, 0, sizeof(used));
+    size_t scan_lim = pool->len < 256 ? pool->len : 256;
+
+    /* Pass 1: 跨 /64(IPv6) 或 /24(IPv4) 子网分散优先挑选健康节点 */
+    if (pool->current_index < scan_lim) {
+        const Result *cur = &pool->items[pool->current_index];
+        if (cur->consecutive_fail == 0 || (cur_ms - cur->last_fail_ms) >= 30000) {
+            new_slots[new_cnt++] = pool->current_index;
+            used[pool->current_index] = 1;
+        }
+    }
+    for (size_t i = 0; i < scan_lim && new_cnt < want; i++) {
+        if (used[i]) continue;
+        const Result *it = &pool->items[i];
+        if (it->consecutive_fail > 0 && (cur_ms - it->last_fail_ms) < 30000) continue;
+        int same_sub = 0;
+        for (int j = 0; j < new_cnt; j++) {
+            if (ip_same_subnet(it->ip, pool->items[new_slots[j]].ip)) {
+                same_sub = 1;
+                break;
+            }
+        }
+        if (!same_sub) {
+            new_slots[new_cnt++] = i;
+            used[i] = 1;
+        }
+    }
+    /* Pass 2: 跨子网不足 K 个时，用剩余健康节点补足 K 个 */
+    for (size_t i = 0; i < scan_lim && new_cnt < want; i++) {
+        if (used[i]) continue;
+        const Result *it = &pool->items[i];
+        if (it->consecutive_fail > 0 && (cur_ms - it->last_fail_ms) < 30000) continue;
+        new_slots[new_cnt++] = i;
+        used[i] = 1;
+    }
+    /* Pass 3: 极端全冷却时兜底至少保留 1 个槽位 */
+    if (new_cnt == 0 && pool->len > 0) {
+        size_t fb = (pool->current_index < pool->len) ? pool->current_index : 0;
+        new_slots[new_cnt++] = fb;
+    }
+
+    for (int i = 0; i < new_cnt; i++) {
+        pool->bal_slots[i] = new_slots[i];
+        int act = 0;
+        const char *nip = pool->items[new_slots[i]].ip;
+        for (int oi = 0; oi < old_cnt; oi++) {
+            if (old_ips[oi][0] && strcmp(old_ips[oi], nip) == 0) {
+                act = old_act[oi];
+                break;
+            }
+        }
+        pool->bal_active[i] = act;
+    }
+    for (int i = new_cnt; i < MAX_BALANCE_SLOTS; i++) {
+        pool->bal_slots[i] = 0;
+        pool->bal_active[i] = 0;
+    }
+    pool->bal_count = new_cnt;
+}
+
 static int carrier_set_current_candidate(CarrierRuntime *rt, size_t idx) {
     if (!rt || !atomic_load(&g_running)) return 0;
     pthread_mutex_lock(&rt->candidates.mu);
@@ -7819,6 +8078,7 @@ static int carrier_set_current_candidate(CarrierRuntime *rt, size_t idx) {
         rt->candidates.current_addr_len = rt->candidates.items[idx].addr_len;
         rt->candidates.current_index = idx;
         atomic_store_explicit(&rt->candidates.fast_fail_count, 0, memory_order_relaxed);
+        pool_rebuild_balance_slots_locked(&rt->candidates, rt->spec.prof.balance, now_ms());
         pthread_mutex_unlock(&rt->candidates.mu);
         return 1;
     }
@@ -8013,8 +8273,7 @@ static int carrier_switch_next_ip(CarrierRuntime *rt) {
         }
         if (best_k >= 0) {
             size_t idx = tasks[best_k].idx;
-            carrier_set_current_candidate(rt, idx);
-            atomic_store(&rt->candidates.cache_valid, 1);
+            int keep_primary = 0;
             pthread_mutex_lock(&rt->candidates.mu);
             if (idx < rt->candidates.len &&
                 strcmp(rt->candidates.items[idx].ip, tasks[best_k].ip) == 0) {
@@ -8024,9 +8283,21 @@ static int carrier_switch_next_ip(CarrierRuntime *rt) {
                     rt->candidates.items[idx].latency_ms = tasks[best_k].lat;
                 }
             }
+            if (rt->spec.prof.balance >= 2 &&
+                rt->candidates.current_index < rt->candidates.len &&
+                rt->candidates.items[rt->candidates.current_index].consecutive_fail == 0) {
+                keep_primary = 1;
+                pool_rebuild_balance_slots_locked(&rt->candidates, rt->spec.prof.balance, now_ms());
+            }
             pthread_mutex_unlock(&rt->candidates.mu);
-            log_msg("[TCP/H2] [%s] 并行切换/按分回灌至可用节点: %s (候选索引: %zu/%zu, 延迟 %d ms)",
-                    carrier_display_name(rt->spec.mode), tasks[best_k].ip, idx + 1, total_len, tasks[best_k].lat);
+            if (!keep_primary) {
+                carrier_set_current_candidate(rt, idx);
+            }
+            atomic_store(&rt->candidates.cache_valid, 1);
+            log_msg("[TCP/H2] [%s] %s: %s (候选索引: %zu/%zu, 延迟 %d ms)",
+                    carrier_display_name(rt->spec.mode),
+                    keep_primary ? "Top-K 单槽位轮换至可用节点" : "并行切换/按分回灌至可用节点",
+                    tasks[best_k].ip, idx + 1, total_len, tasks[best_k].lat);
             atomic_fetch_add_explicit(&rt->tcp_switch_count, 1, memory_order_relaxed);
             atomic_store_explicit(&rt->candidates.switch_lock, 0, memory_order_release);
             return 1;
@@ -8115,6 +8386,56 @@ static size_t cfd_pick_diverse_slot_idx(const Result *items, size_t len, size_t 
     return chosen[lim];
 }
 
+static void carrier_choose_udp_ip_for_new_session(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
+    if (!rt || !out || sz == 0) return;
+    out[0] = '\0';
+    pthread_mutex_lock(&rt->udp_candidates.mu);
+    if (rt->udp_candidates.items && rt->udp_candidates.len > 0) {
+        if (rt->udp_candidates.bal_count <= 0) {
+            pool_rebuild_balance_slots_locked(&rt->udp_candidates, rt->spec.prof.balance, now_ms());
+        }
+        int bc = rt->udp_candidates.bal_count;
+        if (bc > 0) {
+            unsigned int start_rr = atomic_fetch_add_explicit(&rt->udp_candidates.bal_rr, 1, memory_order_relaxed);
+            int best_s = (int)(start_rr % (unsigned int)bc);
+            int min_act = rt->udp_candidates.bal_active[best_s];
+            for (int off = 1; off < bc; off++) {
+                int s = (int)((start_rr + (unsigned int)off) % (unsigned int)bc);
+                if (rt->udp_candidates.bal_active[s] < min_act) {
+                    min_act = rt->udp_candidates.bal_active[s];
+                    best_s = s;
+                }
+            }
+            size_t idx = rt->udp_candidates.bal_slots[best_s];
+            if (idx < rt->udp_candidates.len) {
+                snprintf(out, sz, "%s", rt->udp_candidates.items[idx].ip);
+                if (out_sa && out_salen) {
+                    *out_sa = rt->udp_candidates.items[idx].addr;
+                    *out_salen = rt->udp_candidates.items[idx].addr_len;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&rt->udp_candidates.mu);
+    if (!out[0]) {
+        carrier_get_current_udp_ip_sa(rt, out, sz, out_sa, out_salen);
+    }
+}
+
+static void carrier_adjust_udp_slot_active(CarrierRuntime *rt, const char *ip, int delta) {
+    if (!rt || !ip || !*ip || rt->spec.prof.balance <= 1) return;
+    pthread_mutex_lock(&rt->udp_candidates.mu);
+    for (int s = 0; s < rt->udp_candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
+        size_t idx = rt->udp_candidates.bal_slots[s];
+        if (idx < rt->udp_candidates.len && strcmp(rt->udp_candidates.items[idx].ip, ip) == 0) {
+            int v = rt->udp_candidates.bal_active[s] + delta;
+            rt->udp_candidates.bal_active[s] = (v > 0) ? v : 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&rt->udp_candidates.mu);
+}
+
 static void carrier_get_current_udp_ip_slot_sa(CarrierRuntime *rt, int slot, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
     if (!rt || !out || sz == 0) return;
     if (slot <= 0 || !rt->spec.is_cfd) {
@@ -8155,6 +8476,7 @@ static int carrier_set_current_udp_candidate(CarrierRuntime *rt, size_t idx) {
         rt->udp_candidates.current_addr = rt->udp_candidates.items[idx].addr;
         rt->udp_candidates.current_addr_len = rt->udp_candidates.items[idx].addr_len;
         atomic_store_explicit(&rt->udp_candidates.fast_fail_count, 0, memory_order_relaxed);
+        pool_rebuild_balance_slots_locked(&rt->udp_candidates, rt->spec.prof.balance, now_ms());
         cf_a64_fetch_add_rel(&rt->udp_candidates.epoch, 1);
         pthread_mutex_unlock(&rt->udp_candidates.mu);
         return 1;
@@ -8282,8 +8604,7 @@ CFNAT_NODISCARD static int carrier_switch_next_udp_ip(CarrierRuntime *rt) {
         }
         if (best_k >= 0) {
             size_t idx = tasks[best_k].idx;
-            carrier_set_current_udp_candidate(rt, idx);
-            atomic_store(&rt->udp_candidates.cache_valid, 1);
+            int keep_primary = 0;
             pthread_mutex_lock(&rt->udp_candidates.mu);
             if (idx < rt->udp_candidates.len &&
                 strcmp(rt->udp_candidates.items[idx].ip, tasks[best_k].ip) == 0) {
@@ -8293,9 +8614,22 @@ CFNAT_NODISCARD static int carrier_switch_next_udp_ip(CarrierRuntime *rt) {
                     rt->udp_candidates.items[idx].latency_ms = tasks[best_k].lat;
                 }
             }
+            if (rt->spec.prof.balance >= 2 &&
+                rt->udp_candidates.current_index < rt->udp_candidates.len &&
+                rt->udp_candidates.items[rt->udp_candidates.current_index].consecutive_fail == 0) {
+                keep_primary = 1;
+                pool_rebuild_balance_slots_locked(&rt->udp_candidates, rt->spec.prof.balance, now_ms());
+                cf_a64_fetch_add_rel(&rt->udp_candidates.epoch, 1);
+            }
             pthread_mutex_unlock(&rt->udp_candidates.mu);
-            log_msg("[UDP/H3] [%s] 并行切换/按分回灌至可用节点: %s (候选索引: %zu/%zu, 延迟 %d ms)",
-                    carrier_display_name(rt->spec.mode), tasks[best_k].ip, idx + 1, total_len, tasks[best_k].lat);
+            if (!keep_primary) {
+                carrier_set_current_udp_candidate(rt, idx);
+            }
+            atomic_store(&rt->udp_candidates.cache_valid, 1);
+            log_msg("[UDP/H3] [%s] %s: %s (候选索引: %zu/%zu, 延迟 %d ms)",
+                    carrier_display_name(rt->spec.mode),
+                    keep_primary ? "Top-K 单槽位轮换至可用节点" : "并行切换/按分回灌至可用节点",
+                    tasks[best_k].ip, idx + 1, total_len, tasks[best_k].lat);
             atomic_fetch_add_explicit(&rt->udp_switch_count, 1, memory_order_relaxed);
             atomic_store_explicit(&rt->udp_candidates.switch_lock, 0, memory_order_release);
             return 1;
@@ -8357,7 +8691,17 @@ static void carrier_note_connection_failed(CarrierRuntime *rt, const char *ip) {
             break;
         }
     }
-    if (strcmp(rt->candidates.current_ip, ip) == 0) {
+    if (rt->spec.prof.balance >= 2) {
+        for (int s = 0; s < rt->candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
+            size_t bidx = rt->candidates.bal_slots[s];
+            if (bidx < rt->candidates.len &&
+                strcmp(rt->candidates.items[bidx].ip, ip) == 0 &&
+                rt->candidates.items[bidx].consecutive_fail >= 2) {
+                should_switch = 1;
+                break;
+            }
+        }
+    } else if (strcmp(rt->candidates.current_ip, ip) == 0) {
         if (atomic_fetch_add_explicit(&rt->candidates.fast_fail_count, 1, memory_order_relaxed) + 1 >= 2) {
             atomic_store(&rt->candidates.cache_valid, 0);
             should_switch = 1;
@@ -8371,9 +8715,54 @@ static void carrier_note_connection_failed(CarrierRuntime *rt, const char *ip) {
     }
 }
 
+static void carrier_release_tcp_ip_slot(CarrierRuntime *rt, const char *ip) {
+    if (!rt || !ip || !*ip || rt->spec.prof.balance <= 1) return;
+    pthread_mutex_lock(&rt->candidates.mu);
+    for (int s = 0; s < rt->candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
+        size_t idx = rt->candidates.bal_slots[s];
+        if (idx < rt->candidates.len && strcmp(rt->candidates.items[idx].ip, ip) == 0) {
+            if (rt->candidates.bal_active[s] > 0) rt->candidates.bal_active[s]--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&rt->candidates.mu);
+}
+
 CFNAT_NODISCARD static int carrier_choose_ip_for_connection(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
     if (!rt || !out || sz == 0) return 0;
     out[0] = '\0';
+    if (rt->spec.prof.balance >= 2) {
+        pthread_mutex_lock(&rt->candidates.mu);
+        if (rt->candidates.items && rt->candidates.len > 0) {
+            if (rt->candidates.bal_count <= 0) {
+                pool_rebuild_balance_slots_locked(&rt->candidates, rt->spec.prof.balance, now_ms());
+            }
+            int bc = rt->candidates.bal_count;
+            if (bc > 0) {
+                unsigned int start_rr = atomic_fetch_add_explicit(&rt->candidates.bal_rr, 1, memory_order_relaxed);
+                int best_s = (int)(start_rr % (unsigned int)bc);
+                int min_act = rt->candidates.bal_active[best_s];
+                for (int off = 1; off < bc; off++) {
+                    int s = (int)((start_rr + (unsigned int)off) % (unsigned int)bc);
+                    if (rt->candidates.bal_active[s] < min_act) {
+                        min_act = rt->candidates.bal_active[s];
+                        best_s = s;
+                    }
+                }
+                size_t idx = rt->candidates.bal_slots[best_s];
+                if (idx < rt->candidates.len) {
+                    rt->candidates.bal_active[best_s]++;
+                    snprintf(out, sz, "%s", rt->candidates.items[idx].ip);
+                    if (out_sa && out_salen) {
+                        *out_sa = rt->candidates.items[idx].addr;
+                        *out_salen = rt->candidates.items[idx].addr_len;
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&rt->candidates.mu);
+        if (out[0]) return 1;
+    }
     if (carrier_choose_ip_fast(rt, out, sz, out_sa, out_salen)) return 1;
 
     /* 缓存未命中或处于重选阶段，快速提取当前首选候选，禁止在 accept 循环中做阻塞式网络健康检查 */
@@ -8589,12 +8978,10 @@ static int carrier_rescan_dual_pools(CarrierRuntime *rt) {
         CidrList fresh_cidrs = {0};
         StringList ips = {0};
         uint64_t cand_count = 0;
-#if CFNAT_ENABLE_CFD
         if (rt->spec.is_cfd) {
             ips = load_cfd_ip_list(rt->spec.prof.cfd_ips, rt->spec.prof.cfd_file);
             cand_count = ips.len;
         } else
-#endif
         {
             ensure_ips_and_hotpool(rt->spec.prof.ips_type, rt->spec.prof.enable_h3, 0);
             if (use_cidr) {
@@ -8671,6 +9058,7 @@ static int carrier_rescan_dual_pools(CarrierRuntime *rt) {
         rt->candidates.current_addr_len = new_tcp_items[0].addr_len;
         atomic_store_explicit(&rt->candidates.fast_fail_count, 0, memory_order_relaxed);
         atomic_store_explicit(&rt->candidates.has_node_fail, 0, memory_order_relaxed);
+        pool_rebuild_balance_slots_locked(&rt->candidates, rt->spec.prof.balance, now_ms());
         pthread_mutex_unlock(&rt->candidates.mu);
         free(old_tcp_items);
         atomic_store(&rt->candidates.cache_valid, 1);
@@ -8694,6 +9082,7 @@ static int carrier_rescan_dual_pools(CarrierRuntime *rt) {
         rt->udp_candidates.current_addr = udp_res.items[0].addr;
         rt->udp_candidates.current_addr_len = udp_res.items[0].addr_len;
         atomic_store_explicit(&rt->udp_candidates.fast_fail_count, 0, memory_order_relaxed);
+        pool_rebuild_balance_slots_locked(&rt->udp_candidates, rt->spec.prof.balance, now_ms());
         cf_a64_fetch_add_rel(&rt->udp_candidates.epoch, 1);
         pthread_mutex_unlock(&rt->udp_candidates.mu);
         free(old_udp_items);
@@ -8981,6 +9370,84 @@ static void *carrier_health_thread(void *arg) {
             level = HC_LIGHT;
         }
 
+        if (rt->spec.prof.balance >= 2) {
+            char slot_ips[MAX_BALANCE_SLOTS][MAX_IP_LEN];
+            int slot_n = 0;
+            pthread_mutex_lock(&rt->candidates.mu);
+            for (int s = 0; s < rt->candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
+                size_t bidx = rt->candidates.bal_slots[s];
+                if (bidx < rt->candidates.len) {
+                    snprintf(slot_ips[slot_n++], MAX_IP_LEN, "%s", rt->candidates.items[bidx].ip);
+                }
+            }
+            pthread_mutex_unlock(&rt->candidates.mu);
+            int any_slot_need_switch = 0;
+            int any_slot_ok = 0;
+            for (int s = 0; s < slot_n && atomic_load(&g_running); s++) {
+                int slat = 0;
+                if (carrier_health_check_ip_level(rt, slot_ips[s], level, &slat)) {
+                    any_slot_ok = 1;
+                    pthread_mutex_lock(&rt->candidates.mu);
+                    for (size_t i = 0; i < rt->candidates.len; i++) {
+                        if (strcmp(rt->candidates.items[i].ip, slot_ips[s]) == 0) {
+                            Result *it = &rt->candidates.items[i];
+                            it->consecutive_fail = 0;
+                            if (slat > 0) {
+                                int prev = it->ewma_latency > 0 ? it->ewma_latency : slat;
+                                int diff = (slat > prev) ? (slat - prev) : (prev - slat);
+                                it->jitter_ms = (it->jitter_ms * 7 + diff) / 8;
+                                it->ewma_latency = (prev * 3 + slat) / 4;
+                            }
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&rt->candidates.mu);
+                } else {
+                    int cf = 0;
+                    pthread_mutex_lock(&rt->candidates.mu);
+                    for (size_t i = 0; i < rt->candidates.len; i++) {
+                        if (strcmp(rt->candidates.items[i].ip, slot_ips[s]) == 0) {
+                            rt->candidates.items[i].consecutive_fail++;
+                            rt->candidates.items[i].last_fail_ms = now_ms();
+                            cf = rt->candidates.items[i].consecutive_fail;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&rt->candidates.mu);
+                    warn_msg("[TCP/H2] [%s] Top-%d 槽位 %d (%s) 状态检查失败 (%d/2)",
+                             carrier_display_name(rt->spec.mode), slot_n, s + 1, slot_ips[s], cf);
+                    if (cf >= 2) {
+                        any_slot_need_switch = 1;
+                        if (!rt->spec.is_cfd) {
+                            hotpool_record_failure(ips_type, 0, slot_ips[s], 2);
+                        }
+                    }
+                }
+            }
+            if (any_slot_ok) {
+                fail = 0;
+                consecutive_success++;
+                atomic_store(&rt->candidates.cache_valid, 1);
+            } else if (slot_n > 0) {
+                fail++;
+                consecutive_success = 0;
+            }
+            if (any_slot_need_switch) {
+                if (!network_sentinel_ok(ips_type, 1500)) {
+                    net_set_frozen(ips_type, 1);
+                    warn_msg("[TCP/H2] [%s] 本机 IPv%d 哨兵无响应，已冻结热库免扣分", carrier_display_name(rt->spec.mode), ips_type);
+                } else {
+                    if (!rt->spec.is_cfd) hotpool_flush_all();
+                    carrier_trigger_maintenance(rt, MAINT_SWITCH_TCP);
+                }
+            }
+            long long last_act = cf_a64_load(&rt->last_tcp_active_ms);
+            int is_active = (atomic_load_explicit(&rt->active_tcp_conns, memory_order_relaxed) > 0) ||
+                            (last_act > 0 && ((long long)now_ms() - last_act) < 30000LL);
+            int sleep_dur = any_slot_need_switch ? 10000 : (is_active ? 15000 : ((consecutive_success >= 5) ? 60000 : 30000));
+            next_probe_ms = now_ms() + sleep_dur;
+            continue;
+        }
         int latency = 0;
         if (!ip[0] || !carrier_health_check_ip_level(rt, ip, level, &latency)) {
             fail++;
@@ -9289,6 +9756,52 @@ static void *carrier_udp_health_thread(void *arg) {
             }
         }
 
+        if (rt->spec.prof.balance >= 2) {
+            char extra_ips[MAX_BALANCE_SLOTS][MAX_IP_LEN];
+            int extra_n = 0;
+            pthread_mutex_lock(&rt->udp_candidates.mu);
+            for (int s = 0; s < rt->udp_candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
+                size_t bidx = rt->udp_candidates.bal_slots[s];
+                if (bidx < rt->udp_candidates.len && strcmp(rt->udp_candidates.items[bidx].ip, ip) != 0) {
+                    snprintf(extra_ips[extra_n++], MAX_IP_LEN, "%s", rt->udp_candidates.items[bidx].ip);
+                }
+            }
+            pthread_mutex_unlock(&rt->udp_candidates.mu);
+            int extra_need_switch = 0;
+            for (int s = 0; s < extra_n && atomic_load(&g_running); s++) {
+                int elat = 0;
+                if (quic_probe_ip(extra_ips[s], target_port, delay_ms, &elat)) {
+                    pthread_mutex_lock(&rt->udp_candidates.mu);
+                    for (size_t i = 0; i < rt->udp_candidates.len; i++) {
+                        if (strcmp(rt->udp_candidates.items[i].ip, extra_ips[s]) == 0) {
+                            rt->udp_candidates.items[i].consecutive_fail = 0;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&rt->udp_candidates.mu);
+                } else {
+                    long long win_until = cf_a64_load(&rt->qos_suspect_until_ms);
+                    if ((long long)now_ms() >= win_until) {
+                        int cf = 0;
+                        pthread_mutex_lock(&rt->udp_candidates.mu);
+                        for (size_t i = 0; i < rt->udp_candidates.len; i++) {
+                            if (strcmp(rt->udp_candidates.items[i].ip, extra_ips[s]) == 0) {
+                                rt->udp_candidates.items[i].consecutive_fail++;
+                                rt->udp_candidates.items[i].last_fail_ms = now_ms();
+                                cf = rt->udp_candidates.items[i].consecutive_fail;
+                                break;
+                            }
+                        }
+                        pthread_mutex_unlock(&rt->udp_candidates.mu);
+                        if (cf >= 2) extra_need_switch = 1;
+                    }
+                }
+            }
+            if (extra_need_switch && fail < 2) {
+                log_msg("[UDP/H3] [%s] Top-K 均衡槽位健康检查失败，触发单槽轮换", carrier_display_name(rt->spec.mode));
+                carrier_trigger_maintenance(rt, MAINT_SWITCH_UDP);
+            }
+        }
         if (fail >= 2) {
             int ips_type = rt->spec.prof.ips_type > 0 ? rt->spec.prof.ips_type : g_cfg.ips_type;
             if (!network_sentinel_ok(ips_type, 1500)) {
@@ -9399,6 +9912,7 @@ static void *carrier_accept_thread(void *arg) {
         ConnCtx *cc = calloc(1, sizeof(ConnCtx));
         if (!cc) {
             close(cfd);
+            carrier_release_tcp_ip_slot(rt, ip);
             atomic_fetch_sub_explicit(&rt->active_tcp_conns, 1, memory_order_relaxed);
             atomic_fetch_sub(&g_active_tcp_conns, 1);
             continue;
@@ -9423,6 +9937,7 @@ static void *carrier_accept_thread(void *arg) {
         if (create_small_thread(&tid, connection_thread, cc) != 0) {
             warn_msg("[TCP/H2] #%llu [%s] 创建连接处理线程失败", conn_id, carrier_display_name(rt->spec.mode));
             close(cfd);
+            carrier_release_tcp_ip_slot(rt, ip);
             free(cc);
             atomic_fetch_sub_explicit(&rt->active_tcp_conns, 1, memory_order_relaxed);
             atomic_fetch_sub(&g_active_tcp_conns, 1);
@@ -9769,9 +10284,20 @@ static UdpSession *find_or_create_udp_session_sa(CarrierRuntime *rt, const struc
 
     if (s) {
         /* P1: 上游会话动态热迁移——当优选 IP 切换或上游套接字异常断开时，平滑重连至新上游 */
-        if (strcmp(s->target_ip, target_ip) != 0 || !cfnat_socket_valid(s->upstream_fd)) {
+        int need_migrate = !cfnat_socket_valid(s->upstream_fd);
+        if (!need_migrate && strcmp(s->target_ip, target_ip) != 0) {
+            /* Top-K 均衡模式下保持已有 5 元组会话的粘性绑定，仅单 IP 模式跟随全局 target_ip 迁移 */
+            if (rt->spec.prof.balance <= 1) need_migrate = 1;
+        }
+        if (need_migrate) {
+            char old_tip[MAX_IP_LEN];
+            snprintf(old_tip, sizeof(old_tip), "%s", s->target_ip);
             if (cfnat_socket_valid(s->upstream_fd)) close(s->upstream_fd);
             s->upstream_fd = udp_connect_upstream_sa(target_ip, target_sa, target_salen, target_port, rt->udp_session_count);
+            if (strcmp(old_tip, target_ip) != 0) {
+                carrier_adjust_udp_slot_active(rt, old_tip, -1);
+                carrier_adjust_udp_slot_active(rt, target_ip, +1);
+            }
             snprintf(s->target_ip, sizeof(s->target_ip), "%s", target_ip);
             s->target_port = target_port;
             int64_t migrate_ms = now_ms();
@@ -9808,6 +10334,7 @@ static UdpSession *find_or_create_udp_session_sa(CarrierRuntime *rt, const struc
             if (prev_oldest) prev_oldest->next = oldest->next;
             else rt->udp_sessions = oldest->next;
             udp_hash_remove(rt, oldest);
+            carrier_adjust_udp_slot_active(rt, oldest->target_ip, -1);
             if (cfnat_socket_valid(oldest->upstream_fd)) close(oldest->upstream_fd);
             if (rt->udp_session_count > 0) rt->udp_session_count--;
             atomic_store_explicit(&rt->active_udp_conns, (int)rt->udp_session_count, memory_order_relaxed);
@@ -9848,6 +10375,7 @@ static UdpSession *find_or_create_udp_session_sa(CarrierRuntime *rt, const struc
     new_sess->down_collapse_ms = 0;
     new_sess->down_collapsed = 0;
     new_sess->sess_id = cf_a64_fetch_add(&g_udp_sess_seq, 1) + 1;
+    carrier_adjust_udp_slot_active(rt, target_ip, +1);
     rt->udp_session_count++;
     atomic_store_explicit(&rt->active_udp_conns, (int)rt->udp_session_count, memory_order_relaxed);
     cf_a64_store(&rt->last_udp_active_ms, new_sess->created_ms);
@@ -10036,7 +10564,18 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
                     break;
                 }
             }
-            if (strcmp(rt->udp_candidates.current_ip, s->target_ip) == 0) {
+            int match_active_slot = (strcmp(rt->udp_candidates.current_ip, s->target_ip) == 0);
+            if (!match_active_slot && rt->spec.prof.balance >= 2) {
+                for (int bs = 0; bs < rt->udp_candidates.bal_count && bs < MAX_BALANCE_SLOTS; bs++) {
+                    size_t bidx = rt->udp_candidates.bal_slots[bs];
+                    if (bidx < rt->udp_candidates.len &&
+                        strcmp(rt->udp_candidates.items[bidx].ip, s->target_ip) == 0) {
+                        match_active_slot = 1;
+                        break;
+                    }
+                }
+            }
+            if (match_active_slot) {
                 if (is_stalled) {
                     atomic_store_explicit(&rt->udp_candidates.fast_fail_count, 0, memory_order_relaxed);
                     atomic_store(&rt->udp_candidates.cache_valid, 0);
@@ -10073,6 +10612,7 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
             }
             udp_hash_remove(rt, del);
             s = s->next;
+            carrier_adjust_udp_slot_active(rt, del->target_ip, -1);
             if (cfnat_socket_valid(del->upstream_fd)) {
                 close(del->upstream_fd);
             }
@@ -10371,8 +10911,20 @@ static void *carrier_udp_thread(void *arg) {
                     struct sockaddr_storage *c_ss = &client_addrs[m];
                     socklen_t c_len = client_lens[m];
                     UdpSession *sess = rt->last_udp_sess;
-                    if (!sess || !sockaddr_equal(&sess->client_addr, c_ss) || cfnat_socket_invalid(sess->upstream_fd) || strcmp(sess->target_ip, cur_target_ip) != 0) {
-                        if (cur_target_ip[0]) {
+                    int topk_pin = (rt->spec.prof.balance >= 2 && udp_slot == 0);
+                    if (!sess || !sockaddr_equal(&sess->client_addr, c_ss) || cfnat_socket_invalid(sess->upstream_fd) ||
+                        (!topk_pin && strcmp(sess->target_ip, cur_target_ip) != 0)) {
+                        if (topk_pin) {
+                            char pick_ip[MAX_IP_LEN] = {0};
+                            struct sockaddr_storage pick_sa = {0};
+                            socklen_t pick_salen = 0;
+                            carrier_choose_udp_ip_for_new_session(rt, pick_ip, sizeof(pick_ip), &pick_sa, &pick_salen);
+                            if (pick_ip[0]) {
+                                sess = find_or_create_udp_session_sa(rt, c_ss, c_len, pick_ip, &pick_sa, pick_salen, target_port, (uint8_t)batch_bufs[m][0]);
+                            } else {
+                                sess = nullptr;
+                            }
+                        } else if (cur_target_ip[0]) {
                             sess = find_or_create_udp_session_sa(rt, c_ss, c_len, cur_target_ip, p_target_sa, *p_target_salen, target_port, (uint8_t)batch_bufs[m][0]);
                         } else {
                             sess = nullptr;
@@ -10435,8 +10987,20 @@ static void *carrier_udp_thread(void *arg) {
                 if (n <= 0) break;
 
                 UdpSession *sess = rt->last_udp_sess;
-                if (!sess || !sockaddr_equal(&sess->client_addr, &client_ss) || cfnat_socket_invalid(sess->upstream_fd) || strcmp(sess->target_ip, cur_target_ip) != 0) {
-                    if (cur_target_ip[0]) {
+                int topk_pin = (rt->spec.prof.balance >= 2 && udp_slot == 0);
+                if (!sess || !sockaddr_equal(&sess->client_addr, &client_ss) || cfnat_socket_invalid(sess->upstream_fd) ||
+                    (!topk_pin && strcmp(sess->target_ip, cur_target_ip) != 0)) {
+                    if (topk_pin) {
+                        char pick_ip[MAX_IP_LEN] = {0};
+                        struct sockaddr_storage pick_sa = {0};
+                        socklen_t pick_salen = 0;
+                        carrier_choose_udp_ip_for_new_session(rt, pick_ip, sizeof(pick_ip), &pick_sa, &pick_salen);
+                        if (pick_ip[0]) {
+                            sess = find_or_create_udp_session_sa(rt, &client_ss, (socklen_t)client_len, pick_ip, &pick_sa, pick_salen, target_port, (uint8_t)buf[0]);
+                        } else {
+                            sess = nullptr;
+                        }
+                    } else if (cur_target_ip[0]) {
                         sess = find_or_create_udp_session_sa(rt, &client_ss, (socklen_t)client_len, cur_target_ip, p_target_sa, *p_target_salen, target_port, (uint8_t)buf[0]);
                     } else {
                         sess = nullptr;
@@ -10616,12 +11180,29 @@ static void log_runtime_stats(void) {
         const char *udp_branch = is_last_rt ? "└─" : "├─";
         const char *name = carrier_display_name(rt->spec.mode);
 
+        int tcp_bal = 0, udp_bal = 0;
+        pthread_mutex_lock(&rt->candidates.mu);
+        tcp_bal = rt->candidates.bal_count;
+        pthread_mutex_unlock(&rt->candidates.mu);
+        pthread_mutex_lock(&rt->udp_candidates.mu);
+        udp_bal = rt->udp_candidates.bal_count;
+        pthread_mutex_unlock(&rt->udp_candidates.mu);
+
+        char tcp_bal_str[32] = "";
+        if (rt->spec.prof.balance >= 2 && tcp_bal > 1) {
+            snprintf(tcp_bal_str, sizeof(tcp_bal_str), ", Top%d均衡", tcp_bal);
+        }
+        char udp_bal_str[32] = "";
+        if (rt->spec.prof.balance >= 2 && udp_bal > 1) {
+            snprintf(udp_bal_str, sizeof(udp_bal_str), ", Top%d均衡", udp_bal);
+        }
+
         char tcp_part[256];
         if (!rt->spec.prof.enable_h2) {
             snprintf(tcp_part, sizeof(tcp_part), "已禁用");
         } else if (tcp_ip[0] && tcp_len > 0) {
-            snprintf(tcp_part, sizeof(tcp_part), "%s (%s, %dms, 池%zu, 累计切%u)",
-                     tcp_ip, tcp_colo[0] ? tcp_colo : "UNK", tcp_lat >= 0 ? tcp_lat : 0, tcp_len, tcp_sw);
+            snprintf(tcp_part, sizeof(tcp_part), "%s (%s, %dms, 池%zu%s, 累计切%u)",
+                     tcp_ip, tcp_colo[0] ? tcp_colo : "UNK", tcp_lat >= 0 ? tcp_lat : 0, tcp_len, tcp_bal_str, tcp_sw);
         } else {
             snprintf(tcp_part, sizeof(tcp_part), "无可用节点 (池%zu, 累计切%u)", tcp_len, tcp_sw);
         }
@@ -10630,9 +11211,9 @@ static void log_runtime_stats(void) {
         if (!rt->spec.prof.enable_h3) {
             snprintf(udp_part, sizeof(udp_part), "已禁用");
         } else if (udp_ip[0] && udp_len > 0) {
-            snprintf(udp_part, sizeof(udp_part), "%s (%s, %dms, 链路丢包%s, 池%zu, 会话%zu, 累计切%u, 队列丢包 %u/%llu)",
+            snprintf(udp_part, sizeof(udp_part), "%s (%s, %dms, 链路丢包%s, 池%zu%s, 会话%zu, 累计切%u, 队列丢包 %u/%llu)",
                      udp_ip, udp_colo[0] ? udp_colo : "UNK", udp_lat >= 0 ? udp_lat : 0,
-                     loss_str, udp_len, udp_sess, udp_sw, up_drop, down_drop);
+                     loss_str, udp_len, udp_bal_str, udp_sess, udp_sw, up_drop, down_drop);
         } else {
             snprintf(udp_part, sizeof(udp_part), "无可用节点 (链路丢包%s, 池%zu, 会话%zu, 累计切%u, 队列丢包 %u/%llu)",
                      loss_str, udp_len, udp_sess, udp_sw, up_drop, down_drop);
@@ -10651,7 +11232,6 @@ static void log_runtime_stats(void) {
     log_msg("%s", buf);
 }
 
-#if CFNAT_ENABLE_CFD
 static void carrier_try_bind_cfd_multi(CarrierRuntime *rt, int use_h2, int use_h3) {
     if (!rt || !rt->spec.is_cfd) return;
     char host[MAX_ADDR_LEN] = {0};
@@ -10699,7 +11279,6 @@ static void carrier_try_bind_cfd_multi(CarrierRuntime *rt, int use_h2, int use_h
                 carrier_display_name(rt->spec.mode), port);
     }
 }
-#endif
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
@@ -10891,9 +11470,7 @@ int main(int argc, char **argv) {
                     rt->udp_candidates.len = 0;
                     continue;
                 }
-#if CFNAT_ENABLE_CFD
                 carrier_try_bind_cfd_multi(rt, use_h2, use_h3);
-#endif
                 log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%d，非TLS目标端口：%d",
                         carrier_display_name(rt->spec.mode), rt->spec.addr, proto_desc,
                         rt->spec.prof.port, rt->spec.prof.http_port);
@@ -10911,7 +11488,6 @@ int main(int argc, char **argv) {
             int use_cidr = (!rt->spec.is_cfd && rt->spec.prof.ips_type == 4 && !rt->spec.prof.random_mode);
             CidrList profile_cidrs = {0};
             StringList profile_ips = {0};
-#if CFNAT_ENABLE_CFD
             if (rt->spec.is_cfd) {
                 profile_ips = load_cfd_ip_list(rt->spec.prof.cfd_ips, rt->spec.prof.cfd_file);
                 if (profile_ips.len == 0) {
@@ -10919,7 +11495,6 @@ int main(int argc, char **argv) {
                     continue;
                 }
             } else
-#endif
             if (use_cidr) {
                 profile_cidrs = load_cidr_list(cur_ipfile, 0, g_cfg.ips_v4_to_cidr);
                 if (profile_cidrs.len == 0) {
@@ -11137,9 +11712,7 @@ int main(int argc, char **argv) {
                         rt->candidates.current_ip, tcp_lat, rt->candidates.len);
             }
 
-#if CFNAT_ENABLE_CFD
             carrier_try_bind_cfd_multi(rt, use_h2, use_h3);
-#endif
             if (carrier_start_threads(rt) == 0) {
                 started_count++;
             } else {
