@@ -12168,7 +12168,7 @@ static int http_get_ipv4_80(const char *host, const char *req_path, char *out, s
         if (errno != EINPROGRESS && errno != EWOULDBLOCK) { close(fd); return -1; }
 #endif
         int rem = (int)(deadline - now_ms());
-        if (rem <= 0 || cfnat_poll_single(fd, 1, rem) <= 0) { close(fd); return -1; }
+        if (rem <= 0 || cfnat_poll_single(fd, 2, rem) <= 0) { close(fd); return -1; }
         int soerr = 0;
         socklen_t slen = sizeof(soerr);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &slen) != 0 || soerr != 0) {
@@ -12196,7 +12196,7 @@ static int http_get_ipv4_80(const char *host, const char *req_path, char *out, s
 #else
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
 #endif
-            if (cfnat_poll_single(fd, 1, rem) <= 0) { close(fd); return -1; }
+            if (cfnat_poll_single(fd, 2, rem) <= 0) { close(fd); return -1; }
             continue;
         }
         close(fd);
@@ -12207,7 +12207,7 @@ static int http_get_ipv4_80(const char *host, const char *req_path, char *out, s
     while (got + 1 < out_sz) {
         int rem = (int)(deadline - now_ms());
         if (rem <= 0) break;
-        int pr = cfnat_poll_single(fd, 0, rem);
+        int pr = cfnat_poll_single(fd, 1, rem);
         if (pr <= 0) break;
         ssize_t n = recv(fd, out + got, (int)(out_sz - 1 - got), 0);
         if (n > 0) { got += (size_t)n; continue; }
