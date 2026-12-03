@@ -52,7 +52,7 @@ jobs:
           inputs.targets == '' ||
           contains(inputs.targets, 'all') ||
           (contains(inputs.targets, 'android') || contains(inputs.targets, 'arm64') || contains(inputs.targets, 'amd64'))
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/android-ndk-r27c
           key: ndk-${{ runner.os }}-${{ runner.arch }}-r27c-v1
@@ -90,7 +90,7 @@ jobs:
 
       - name: Cache Zig & UPX toolchains
         id: cache-zig
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             /tmp/zig-toolchain
@@ -104,7 +104,7 @@ jobs:
           inputs.targets == '' ||
           contains(inputs.targets, 'all') ||
           (contains(inputs.targets, 'freebsd') || contains(inputs.targets, 'arm64') || contains(inputs.targets, 'amd64'))
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/freebsd-sysroot
           key: freebsd-sysroot-${{ env.FREEBSD_VER }}-v1
@@ -117,7 +117,7 @@ jobs:
           contains(inputs.targets, 'all') ||
           contains(inputs.targets, 'windows') ||
           contains(inputs.targets, 'msvc')
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/xwin-sdk
           key: xwin-sdk-${{ env.XWIN_VERSION }}-x86_64-aarch64-v1
@@ -236,6 +236,41 @@ jobs:
             fi
           fi
 
+      - name: Save toolchains & sysroots cache (even on build failure)
+        if: "!cancelled()"
+        shell: bash
+        run: echo "Saving newly fetched toolchains before build..."
+
+      - name: Save Android NDK cache
+        if: "!cancelled() && steps.cache-ndk.outputs.cache-hit != 'true' && (github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'all') || contains(inputs.targets, 'android') || contains(inputs.targets, 'arm64') || contains(inputs.targets, 'amd64'))"
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/android-ndk-r27c
+          key: ndk-${{ runner.os }}-${{ runner.arch }}-r27c-v1
+
+      - name: Save Zig & UPX cache
+        if: "!cancelled() && steps.cache-zig.outputs.cache-hit != 'true'"
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /tmp/zig-toolchain
+            /tmp/upx-toolchain
+          key: zig-upx-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.UPX_VERSION }}
+
+      - name: Save FreeBSD sysroots cache
+        if: "!cancelled() && steps.cache-freebsd.outputs.cache-hit != 'true' && (github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'all') || contains(inputs.targets, 'freebsd') || contains(inputs.targets, 'arm64') || contains(inputs.targets, 'amd64'))"
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/freebsd-sysroot
+          key: freebsd-sysroot-${{ env.FREEBSD_VER }}-v1
+
+      - name: Save Windows SDK & CRT cache
+        if: "!cancelled() && steps.cache-xwin.outputs.cache-hit != 'true' && (github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'all') || contains(inputs.targets, 'windows') || contains(inputs.targets, 'msvc'))"
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/xwin-sdk
+          key: xwin-sdk-${{ env.XWIN_VERSION }}-x86_64-aarch64-v1
+
       - name: Build selected Ubuntu pool targets concurrently
         shell: bash
         env:
@@ -313,13 +348,16 @@ jobs:
               "$SOURCE_FILE" -o "release/${out}" \
               -Wl,--gc-sections -lws2_32 -ldnsapi -lwininet -static -s
           }
+          ZIG_LIB_INC="$(dirname "$(command -v zig)")/lib/include"
           build_zig_windows_msvc() {
             local name="$1" target="$2" xwin_arch="$3" out="$4"
             ZIG_LOCAL_CACHE_DIR="/tmp/zig-cache/${name}/local" \
             ZIG_GLOBAL_CACHE_DIR="/tmp/zig-cache/global" \
             zig cc -target "$target" "${COMMON_SIZE_FLAGS[@]}" -fno-lto \
+              -nostdinc \
               -D_CRT_SECURE_NO_WARNINGS \
               -finput-charset=UTF-8 -fexec-charset=UTF-8 \
+              -isystem "$ZIG_LIB_INC" \
               -isystem /tmp/xwin-sdk/crt/include \
               -isystem /tmp/xwin-sdk/sdk/include/ucrt \
               -isystem /tmp/xwin-sdk/sdk/include/um \
@@ -373,7 +411,7 @@ jobs:
           want windows gnu arm64  && launch windows-arm64 build_zig_windows windows-arm64 aarch64-windows-gnu cfnat-windows-arm64.exe
           # Windows MSVC (2, cross-compiled via Zig + xwin WinSDK)
           want windows msvc amd64 && launch windows-amd64-msvc build_zig_windows_msvc windows-amd64-msvc x86_64-windows-msvc  x86_64 cfnat-windows-amd64-msvc.exe
-          want windows msvc arm64 && launch windows-arm64-msvc build_zig_windows_msvc windows-arm64-msvc aarch64-windows-msvc arm64  cfnat-windows-arm64-msvc.exe
+          want windows msvc arm64 && launch windows-arm64-msvc build_zig_windows_msvc windows-arm64-msvc aarch64-windows-msvc aarch64 cfnat-windows-arm64-msvc.exe
           # Linux 14 架构（同时支持静态版与 -musl 动态版）
           LINUX_SPECS=(
             "linux-amd64|x86_64-linux-musl|"
