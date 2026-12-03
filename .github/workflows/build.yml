@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: '构建目标（逗号/空格分隔，all=全量；分组: linux/linux-static/musl/windows/gnu/msvc/macos/android/freebsd；或具体名如 windows-amd64-msvc,linux-mipsel-musl）'
+        description: '构建目标（逗号/空格分隔，all=全量；分组: linux/linux-static/musl/windows/gnu/msvc/crt/macos/android/freebsd；或具体名如 windows-amd64-msvc,windows-amd64-msvc-crt）'
         required: false
         default: 'all'
       tag_name:
@@ -116,7 +116,8 @@ jobs:
           inputs.targets == '' ||
           contains(inputs.targets, 'all') ||
           contains(inputs.targets, 'windows') ||
-          contains(inputs.targets, 'msvc')
+          contains(inputs.targets, 'msvc') ||
+          contains(inputs.targets, 'crt')
         uses: actions/cache/restore@v4
         with:
           path: /tmp/xwin-sdk
@@ -223,7 +224,7 @@ jobs:
             done
           fi
           # 仅在需要编译 Windows MSVC 且缓存未命中时通过 xwin 拉取 WinSDK & CRT
-          if [[ "$TARGETS" == *" all "* || "$TARGETS" == *" windows "* || "$TARGETS" == *" msvc "* || "$TARGETS" == *"-msvc"* ]]; then
+          if [[ "$TARGETS" == *" all "* || "$TARGETS" == *" windows "* || "$TARGETS" == *" msvc "* || "$TARGETS" == *"-msvc"* || "$TARGETS" == *" crt "* || "$TARGETS" == *"-crt"* ]]; then
             if [ -d "/tmp/xwin-sdk/crt/include" ] && [ -d "/tmp/xwin-sdk/sdk/include/ucrt" ]; then
               echo "✅ Using cached Windows SDK & CRT (/tmp/xwin-sdk)"
             else
@@ -265,7 +266,7 @@ jobs:
           key: freebsd-sysroot-${{ env.FREEBSD_VER }}-v1
 
       - name: Save Windows SDK & CRT cache
-        if: "!cancelled() && steps.cache-xwin.outputs.cache-hit != 'true' && (github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'all') || contains(inputs.targets, 'windows') || contains(inputs.targets, 'msvc'))"
+        if: "!cancelled() && steps.cache-xwin.outputs.cache-hit != 'true' && (github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'all') || contains(inputs.targets, 'windows') || contains(inputs.targets, 'msvc') || contains(inputs.targets, 'crt'))"
         uses: actions/cache/save@v4
         with:
           path: /tmp/xwin-sdk
@@ -349,7 +350,7 @@ jobs:
               -Wl,--gc-sections -lws2_32 -ldnsapi -lwininet -static -s
           }
           build_zig_windows_msvc() {
-            local name="$1" target="$2" xwin_arch="$3" out="$4"
+            local name="$1" target="$2" xwin_arch="$3" crt_mode="$4" out="$5"
             local libc_cfg="/tmp/zig-msvc-${xwin_arch}.libc"
             printf '%s\n' \
               "include_dir=/tmp/xwin-sdk/sdk/include/ucrt" \
@@ -358,15 +359,26 @@ jobs:
               "msvc_lib_dir=/tmp/xwin-sdk/crt/lib/${xwin_arch}" \
               "kernel32_lib_dir=/tmp/xwin-sdk/sdk/lib/um/${xwin_arch}" \
               "gcc_dir=" > "$libc_cfg"
+            local crt_flags=()
+            if [ "$crt_mode" = "dynamic" ]; then
+              crt_flags=(-dynamic -D_DLL)
+            else
+              crt_flags=(-static)
+            fi
             ZIG_LIBC="$libc_cfg" \
             ZIG_LOCAL_CACHE_DIR="/tmp/zig-cache/${name}/local" \
             ZIG_GLOBAL_CACHE_DIR="/tmp/zig-cache/global" \
-            zig cc -target "$target" -O2 -pipe -std=c23 -fno-stack-protector -fno-sanitize=all -Wall -Wextra -Wno-unused-parameter \
+            zig cc -target "$target" -Os -pipe -std=c23 \
+              -ffunction-sections -fdata-sections \
+              -fno-stack-protector -fno-sanitize=all \
+              -Wall -Wextra -Wno-unused-parameter \
               -D_CRT_SECURE_NO_WARNINGS \
               -finput-charset=UTF-8 -fexec-charset=UTF-8 \
               -isystem /tmp/xwin-sdk/sdk/include/um \
               -isystem /tmp/xwin-sdk/sdk/include/shared \
               "$SOURCE_FILE" -o "release/${out}" \
+              "${crt_flags[@]}" \
+              -Wl,/OPT:REF,/OPT:ICF \
               -lws2_32 -ldnsapi -lwininet -ladvapi32 -luser32 -lkernel32 -s
           }
           build_zig_freebsd() {
@@ -410,9 +422,12 @@ jobs:
           # Windows GNU (2)
           want windows gnu amd64  && launch windows-amd64 build_zig_windows windows-amd64 x86_64-windows-gnu  cfnat-windows-amd64.exe
           want windows gnu arm64  && launch windows-arm64 build_zig_windows windows-arm64 aarch64-windows-gnu cfnat-windows-arm64.exe
-          # Windows MSVC (2, cross-compiled via Zig + xwin WinSDK)
-          want windows msvc amd64 && launch windows-amd64-msvc build_zig_windows_msvc windows-amd64-msvc x86_64-windows-msvc  x86_64 cfnat-windows-amd64-msvc.exe
-          want windows msvc arm64 && launch windows-arm64-msvc build_zig_windows_msvc windows-arm64-msvc aarch64-windows-msvc aarch64 cfnat-windows-arm64-msvc.exe
+          # Windows MSVC 静态 CRT 版 (2, 零外部运行库依赖)
+          want windows msvc static amd64 && launch windows-amd64-msvc build_zig_windows_msvc windows-amd64-msvc x86_64-windows-msvc  x86_64  static  cfnat-windows-amd64-msvc.exe
+          want windows msvc static arm64 && launch windows-arm64-msvc build_zig_windows_msvc windows-arm64-msvc aarch64-windows-msvc aarch64 static  cfnat-windows-arm64-msvc.exe
+          # Windows MSVC 动态 CRT 版 (2, 体积精简，依赖系统 UCRT/VCRUNTIME)
+          want windows msvc crt amd64    && launch windows-amd64-msvc-crt build_zig_windows_msvc windows-amd64-msvc-crt x86_64-windows-msvc  x86_64  dynamic cfnat-windows-amd64-msvc-crt.exe
+          want windows msvc crt arm64    && launch windows-arm64-msvc-crt build_zig_windows_msvc windows-arm64-msvc-crt aarch64-windows-msvc aarch64 dynamic cfnat-windows-arm64-msvc-crt.exe
           # Linux 14 架构（同时支持静态版与 -musl 动态版）
           LINUX_SPECS=(
             "linux-amd64|x86_64-linux-musl|"
