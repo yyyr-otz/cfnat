@@ -349,6 +349,18 @@ jobs:
               "$SOURCE_FILE" -o "release/${out}" \
               -Wl,--gc-sections -lws2_32 -ldnsapi -lwininet -static -s
           }
+          # Windows MSVC 目标：编译与链接拆成两步，链接交给 Zig 内置的完整 LLVM COFF 链接器
+          # （`zig lld-link` 子命令，源码 src/main.zig: lldMain → LinkCOFF）。
+          #
+          # 为什么必须拆开：`zig cc` 对 *-windows-msvc 走的是 Zig 自己那套精简 COFF driver，
+          # 它只认白名单里的参数（--gc-sections / --no-gc-sections / --print-gc-sections 等），
+          # 遇到 /OPT:REF、/OPT:ICF 直接 fatal("unsupported linker arg")。而 lld-link 是完整的
+          # MSVC 兼容链接器，/OPT:REF（丢弃不可达 COMDAT）与 /OPT:ICF（合并相同 COMDAT）都原生支持。
+          #
+          # 依赖：xwin 提供的 CRT + Windows SDK 静态库（已有 actions/cache，不需要新增缓存项；
+          #       也不需要 apt install lld —— lld 就编在 zig 二进制里）。
+          # 兜底：任一环节失败自动回落到原来的单步 zig cc 链接，保证 4 个 msvc 目标不会因链接器
+          #       差异而整体构建失败，最坏只是失去 ICF 的几十 KB 体积收益。
           build_zig_windows_msvc() {
             local name="$1" target="$2" xwin_arch="$3" crt_mode="$4" out="$5"
             local libc_cfg="/tmp/zig-msvc-${xwin_arch}.libc"
@@ -359,28 +371,80 @@ jobs:
               "msvc_lib_dir=/tmp/xwin-sdk/crt/lib/${xwin_arch}" \
               "kernel32_lib_dir=/tmp/xwin-sdk/sdk/lib/um/${xwin_arch}" \
               "gcc_dir=" > "$libc_cfg"
+
+            # 回落路径（单步链接）用的 CRT 选择参数，与历史行为完全一致
             local crt_flags=()
+            # 编译阶段只关心 CRT 宏（/MT => _MT；/MD => _MT + _DLL）与链接库名单
+            local crt_macros=(-D_MT)
+            local crt_libs=(libcmt.lib libucrt.lib libvcruntime.lib)
             if [ "$crt_mode" = "dynamic" ]; then
               crt_flags=(-dynamic -D_DLL)
+              crt_macros=(-D_MT -D_DLL)
+              crt_libs=(msvcrt.lib libucrt.lib libvcruntime.lib)
             else
               crt_flags=(-static)
             fi
-            ZIG_LIBC="$libc_cfg" \
-            ZIG_LOCAL_CACHE_DIR="/tmp/zig-cache/${name}/local" \
-            ZIG_GLOBAL_CACHE_DIR="/tmp/zig-cache/global" \
-            zig cc -target "$target" -Os -pipe -std=c23 \
-              -ffunction-sections -fdata-sections \
-              -fno-stack-protector -fno-sanitize=all \
-              -Wall -Wextra -Wno-unused-parameter \
-              -D_CRT_SECURE_NO_WARNINGS \
-              -finput-charset=UTF-8 -fexec-charset=UTF-8 \
-              -isystem /tmp/xwin-sdk/sdk/include/um \
-              -isystem /tmp/xwin-sdk/sdk/include/shared \
-              "$SOURCE_FILE" -o "release/${out}" \
-              "${crt_flags[@]}" \
-              -Wl,/OPT:REF,/OPT:ICF \
-              -lws2_32 -ldnsapi -lwininet -ladvapi32 -luser32 -lkernel32 -s
+
+            local cc_common=(
+              -target "$target" -Os -pipe -std=c23
+              -ffunction-sections -fdata-sections
+              -fno-stack-protector -fno-sanitize=all
+              -Wall -Wextra -Wno-unused-parameter
+              -D_CRT_SECURE_NO_WARNINGS
+              -finput-charset=UTF-8 -fexec-charset=UTF-8
+              -isystem /tmp/xwin-sdk/sdk/include/um
+              -isystem /tmp/xwin-sdk/sdk/include/shared
+            )
+            local machine="X64"
+            if [ "$xwin_arch" = "aarch64" ]; then machine="ARM64"; fi
+
+            local obj="/tmp/build-obj/${name}.obj"
+            local link_ok=0
+            mkdir -p /tmp/build-obj
+            rm -f "$obj" "release/${out}"
+
+            # 1) 只编译不链接：-ffunction-sections/-fdata-sections 让每个函数/数据成为独立 COMDAT，
+            #    这是 ICF 能合并的前提（没有独立 COMDAT 就没有可合并对象）。
+            if ZIG_LIBC="$libc_cfg" \
+               ZIG_LOCAL_CACHE_DIR="/tmp/zig-cache/${name}/local" \
+               ZIG_GLOBAL_CACHE_DIR="/tmp/zig-cache/global" \
+               zig cc "${cc_common[@]}" "${crt_macros[@]}" -c "$SOURCE_FILE" -o "$obj"; then
+              # 2) 用完整 lld-link 链接：/OPT:REF 去掉不可达节，/OPT:ICF 合并相同 COMDAT
+              if zig lld-link \
+                   /NOLOGO \
+                   "/OUT:release/${out}" \
+                   "/MACHINE:${machine}" \
+                   /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup \
+                   /OPT:REF /OPT:ICF \
+                   "/LIBPATH:/tmp/xwin-sdk/sdk/lib/ucrt/${xwin_arch}" \
+                   "/LIBPATH:/tmp/xwin-sdk/crt/lib/${xwin_arch}" \
+                   "/LIBPATH:/tmp/xwin-sdk/sdk/lib/um/${xwin_arch}" \
+                   "$obj" \
+                   "${crt_libs[@]}" \
+                   kernel32.lib ws2_32.lib dnsapi.lib wininet.lib advapi32.lib user32.lib; then
+                # 链接器返回 0 但产物缺失/为空（极罕见）也算失败，交给兜底重跑
+                if [ -s "release/${out}" ]; then link_ok=1; fi
+              fi
+            fi
+
+            # 3) 兜底：lld-link 路径失败则回落到单步 zig cc（无 ICF，但保证构建成功）
+            if [ "$link_ok" -ne 1 ]; then
+              echo "⚠️ [${name}] lld-link(/OPT:REF,/OPT:ICF) 不可用，回落到 Zig 内置 COFF 链接器（仅 --gc-sections，无 ICF）"
+              rm -f "release/${out}"
+              ZIG_LIBC="$libc_cfg" \
+              ZIG_LOCAL_CACHE_DIR="/tmp/zig-cache/${name}/local" \
+              ZIG_GLOBAL_CACHE_DIR="/tmp/zig-cache/global" \
+              zig cc "${cc_common[@]}" \
+                "$SOURCE_FILE" -o "release/${out}" \
+                "${crt_flags[@]}" \
+                -Wl,--gc-sections \
+                -lws2_32 -ldnsapi -lwininet -ladvapi32 -luser32 -lkernel32 -s
+            else
+              echo "✅ [${name}] lld-link 链接完成：/OPT:REF + /OPT:ICF 生效 ($(stat -c%s "release/${out}" 2>/dev/null || echo '?') bytes)"
+              rm -f "$obj"
+            fi
           }
+
           build_zig_freebsd() {
             local name="$1" target="$2" sysarch="$3" out="$4"
             local sr="/tmp/freebsd-sysroot/${sysarch}"
