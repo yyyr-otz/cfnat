@@ -533,6 +533,11 @@ jobs:
             name="${names[$i]}"
             if wait "${pids[$i]}"; then
               echo "✅ [${name}] build succeeded"
+              # 每个目标的详细输出在 /tmp/build-logs/<name>.log 里（launch 做了重定向），
+              # 成功时默认不打印，于是 MSVC 目标的链接器证据（lld-link 是否生效 / 是否回落）会被吞掉。
+              # 这里把含 lld-link / ICF 的行回显出来，让日志本身能自证用的是哪个链接器。
+              grep -hE 'lld-link|OPT:ICF' "/tmp/build-logs/${name}.log" 2>/dev/null \
+                | sed 's/^/    /' || true
             else
               echo "❌ [${name}] build failed"
               cat "/tmp/build-logs/${name}.log"
