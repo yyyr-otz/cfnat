@@ -6982,15 +6982,6 @@ static size_t quic_batch_probe(CarrierRuntime *rt, socket_t fd4, socket_t fd6, i
     return responded_count;
 }
 
-static void quic_drain_socket(socket_t fd) {
-    if (cfnat_socket_invalid(fd)) return;
-    char dump[2048];
-    for (int i = 0; i < 64; i++) {
-        ssize_t n = recvfrom(fd, dump, sizeof(dump), 0, nullptr, nullptr);
-        if (n <= 0) break;
-    }
-}
-
 static int ip_in_list(char (*ips)[MAX_IP_LEN], size_t len, const char *ip) {
     for (size_t i = 0; i < len; i++) {
         if (strcmp(ips[i], ip) == 0) return 1;
@@ -7030,18 +7021,6 @@ static size_t quic_probe_batch_multi_round(CarrierRuntime *rt,
     if (out_any_resp) *out_any_resp = 0;
     if (!batch || cur_len == 0) return 0;
 
-    int need_v4 = 0, need_v6 = 0;
-    for (size_t i = 0; i < cur_len; i++) {
-        if (strchr(batch[i].res.ip, ':')) need_v6 = 1;
-        else need_v4 = 1;
-    }
-
-    socket_t fd4 = need_v4 ? quic_open_probe_socket(AF_INET) : INVALID_SOCKET;
-    socket_t fd6 = need_v6 ? quic_open_probe_socket(AF_INET6) : INVALID_SOCKET;
-    if (cfnat_socket_invalid(fd4) && cfnat_socket_invalid(fd6)) {
-        return 0;
-    }
-
     QuicProbeItem *round_items = calloc(cur_len, sizeof(QuicProbeItem));
     size_t *idx_map = calloc(cur_len, sizeof(size_t));
     int *ok_cnt = calloc(cur_len, sizeof(int));
@@ -7059,8 +7038,6 @@ static size_t quic_probe_batch_multi_round(CarrierRuntime *rt,
         free(max_lat);
         free(miss_cnt);
         free(active);
-        if (cfnat_socket_valid(fd4)) close(fd4);
-        if (cfnat_socket_valid(fd6)) close(fd6);
         return 0;
     }
 
@@ -7070,8 +7047,9 @@ static size_t quic_probe_batch_multi_round(CarrierRuntime *rt,
     }
 
     for (int r = 0; r < probe_rounds && atomic_load(&g_running); r++) {
-        if (r > 0 && sleep_interruptible_ms(200) != 0) break;
+        if (r > 0 && sleep_interruptible_ms(120) != 0) break;
 
+        int need_v4 = 0, need_v6 = 0;
         size_t active_cnt = 0;
         for (size_t i = 0; i < cur_len; i++) {
             if (!active[i]) continue;
@@ -7079,13 +7057,20 @@ static size_t quic_probe_batch_multi_round(CarrierRuntime *rt,
             round_items[active_cnt].responded = 0;
             round_items[active_cnt].latency_ms = 0;
             idx_map[active_cnt] = i;
+            if (strchr(batch[i].res.ip, ':')) need_v6 = 1;
+            else need_v4 = 1;
             active_cnt++;
         }
         if (active_cnt == 0) break;
 
-        quic_drain_socket(fd4);
-        quic_drain_socket(fd6);
+        /* 每轮重建共享 socket 轮换源端口，避免同五元组连续发送 QUIC VN 探针被对端/中间设备静默限频 */
+        socket_t fd4 = need_v4 ? quic_open_probe_socket(AF_INET) : INVALID_SOCKET;
+        socket_t fd6 = need_v6 ? quic_open_probe_socket(AF_INET6) : INVALID_SOCKET;
+        if (cfnat_socket_invalid(fd4) && cfnat_socket_invalid(fd6)) break;
+
         quic_batch_probe(rt, fd4, fd6, target_port, timeout_ms, round_items, active_cnt, active_cnt, 20);
+        if (cfnat_socket_valid(fd4)) close(fd4);
+        if (cfnat_socket_valid(fd6)) close(fd6);
 
         for (size_t k = 0; k < active_cnt; k++) {
             size_t orig = idx_map[k];
@@ -7137,8 +7122,6 @@ static size_t quic_probe_batch_multi_round(CarrierRuntime *rt,
     free(max_lat);
     free(miss_cnt);
     free(active);
-    if (cfnat_socket_valid(fd4)) close(fd4);
-    if (cfnat_socket_valid(fd6)) close(fd6);
     return added;
 }
 
@@ -7170,6 +7153,46 @@ static size_t hotpool_sample_udp_seeds(int ips_type, size_t max_n, StringList *o
 }
 
 /* P0-H3: 方案C抗QoS多轮QUIC测速引擎（冷却 -> 金丝雀探路 -> 小批次换源端口+节拍 -> 子网裂变循环补齐） */
+typedef struct {
+    CarrierRuntime *rt;
+    ResultList *udp_res;
+    atomic_size_t next_idx;
+    int http_port;
+    const char *hreq;
+    int hlen;
+} UdpColoCtx;
+
+static void *udp_colo_worker(void *arg) {
+    UdpColoCtx *ctx = (UdpColoCtx *)arg;
+    while (atomic_load(&g_running)) {
+        size_t ui = atomic_fetch_add(&ctx->next_idx, 1);
+        if (ui >= ctx->udp_res->len) break;
+        Result *item = &ctx->udp_res->items[ui];
+        if (item->data_center[0] && strcmp(item->data_center, "UNK") != 0) continue;
+        socket_t mfd = dial_target_with_proxy_sa(item->ip, &item->addr,
+                                                 item->addr_len, ctx->http_port, 600,
+                                                 ctx->rt->spec.use_baidu_proxy == 1 ? ctx->rt->proxy_pool : nullptr, nullptr);
+        if (cfnat_socket_valid(mfd)) {
+            char mhdr[2048];
+            int mn = -1;
+            if (ctx->hlen > 0 && send_all_timeout(mfd, ctx->hreq, (size_t)ctx->hlen, 600)) {
+                mn = recv_headers(mfd, mhdr, sizeof(mhdr), 600);
+            }
+            close(mfd);
+            char colo[MAX_COLO_LEN] = {0};
+            if (mn > 0 && extract_cfray(mhdr, colo, sizeof(colo)) == 0 && colo[0]) {
+                snprintf(item->data_center, sizeof(item->data_center), "%s", colo);
+                Location *loc = find_location(colo);
+                if (loc) {
+                    snprintf(item->region, sizeof(item->region), "%s", loc->region);
+                    snprintf(item->city, sizeof(item->city), "%s", loc->city);
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
 static void filter_udp_res_colo(CarrierRuntime *rt, ResultList *udp_res, size_t *filtered_out) {
     if (!rt || !udp_res || udp_res->len == 0 || rt->spec.is_cfd) return;
     const char *colo_rule = rt->spec.prof.colo[0] ? rt->spec.prof.colo : g_cfg.colo;
@@ -7182,31 +7205,31 @@ static void filter_udp_res_colo(CarrierRuntime *rt, ResultList *udp_res, size_t 
                         "HEAD %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
                         ppath[0] ? ppath : "/", phost[0] ? phost : "cloudflaremirrors.com");
 
+    size_t unk_cnt = 0;
+    for (size_t ui = 0; ui < udp_res->len; ui++) {
+        if (!udp_res->items[ui].data_center[0] || strcmp(udp_res->items[ui].data_center, "UNK") == 0) {
+            unk_cnt++;
+        }
+    }
+    if (unk_cnt > 0) {
+        UdpColoCtx ctx = { .rt = rt, .udp_res = udp_res, .http_port = http_port, .hreq = hreq, .hlen = hlen };
+        atomic_init(&ctx.next_idx, 0);
+        size_t nthr = unk_cnt < 8 ? unk_cnt : 8;
+        pthread_t tids[8] = {0};
+        for (size_t t = 1; t < nthr; t++) {
+            if (create_small_thread(&tids[t], udp_colo_worker, &ctx) != 0) {
+                tids[t] = 0;
+            }
+        }
+        udp_colo_worker(&ctx);
+        for (size_t t = 1; t < nthr; t++) {
+            if (tids[t]) pthread_join(tids[t], nullptr);
+        }
+    }
+
     size_t write_idx = 0;
     for (size_t ui = 0; ui < udp_res->len && atomic_load(&g_running); ui++) {
         Result item = udp_res->items[ui];
-        if (!item.data_center[0] || strcmp(item.data_center, "UNK") == 0) {
-            socket_t mfd = dial_target_with_proxy_sa(item.ip, &item.addr,
-                                                     item.addr_len, http_port, 600,
-                                                     rt->spec.use_baidu_proxy == 1 ? rt->proxy_pool : nullptr, nullptr);
-            if (cfnat_socket_valid(mfd)) {
-                char mhdr[2048];
-                int mn = -1;
-                if (hlen > 0 && send_all_timeout(mfd, hreq, (size_t)hlen, 600)) {
-                    mn = recv_headers(mfd, mhdr, sizeof(mhdr), 600);
-                }
-                close(mfd);
-                char colo[MAX_COLO_LEN] = {0};
-                if (mn > 0 && extract_cfray(mhdr, colo, sizeof(colo)) == 0 && colo[0]) {
-                    snprintf(item.data_center, sizeof(item.data_center), "%s", colo);
-                    Location *loc = find_location(colo);
-                    if (loc) {
-                        snprintf(item.region, sizeof(item.region), "%s", loc->region);
-                        snprintf(item.city, sizeof(item.city), "%s", loc->city);
-                    }
-                }
-            }
-        }
         if (colo_rule[0]) {
             if (!item.data_center[0] || strcmp(item.data_center, "UNK") == 0 ||
                 !colo_rule_allowed(colo_rule, item.data_center)) {
@@ -7406,6 +7429,18 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
 
         offset += cur_len;
         batch_idx++;
+    }
+
+    if (!rt->spec.is_cfd && udp_res.len > 0 && atomic_load(&g_running)) {
+        const char *c_rule = rt->spec.prof.colo[0] ? rt->spec.prof.colo : g_cfg.colo;
+        if (c_rule[0]) {
+            size_t dropped = 0;
+            filter_udp_res_colo(rt, &udp_res, &dropped);
+            if (dropped > 0) {
+                log_msg("[UDP/H3] [%s] [初筛机房校验] 剔除 %zu 个不匹配 colo(%s) 的节点，当前保留 %zu/%zu",
+                        carrier_display_name(rt->spec.mode), dropped, c_rule, udp_res.len, desired_count);
+            }
+        }
     }
 
     /* 阶段二：若合格 H3 节点不足 ipnum 个，从原 ipnum 个 IP 的 IPv6 /64 或 IPv4 /24 子网循环裂变补齐 */
