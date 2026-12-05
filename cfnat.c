@@ -1571,7 +1571,7 @@ static void usage(const char *p) {
     printf("  -delay=value              有效延迟毫秒上限 (default 300)\n");
     printf("  -ipnum=value              提取的有效 IP 数量 (default 20)\n");
     printf("  -num=value                单 IP 探测尝试次数 (default 5)\n");
-    printf("  -port=value               TLS/QUIC 转发目标端口，支持逗号分隔多端口负载均衡，如 8443,2053 (default 443)\n");
+    printf("  -port=value               TLS/QUIC 转发目标端口，支持逗号分隔多端口负载均衡，如 8443,2053 (支持 -v4-/-v6-/-baidu-/-bd- 前缀, default 443)\n");
     printf("  -http-port=value          非 TLS/HTTP 转发目标端口 (default 80)\n");
     printf("  -code=value               期望响应 HTTP 状态码 (默认缺省 0: 仅测连通性; 显式指定如 200 则做二次状态检测)\n");
     printf("  -domain=value             状态码检查域名地址 (default cloudflaremirrors.com/debian)\n");
@@ -1777,6 +1777,7 @@ static void parse_args(Config *c, int argc, char **argv) {
 
     int v4_ports[MAX_MULTI_PORTS] = {0}, v4_port_count = 0;
     int v6_ports[MAX_MULTI_PORTS] = {0}, v6_port_count = 0;
+    int baidu_ports[MAX_MULTI_PORTS] = {0}, baidu_port_count = 0;
     int v4_http_port = 0, v6_http_port = 0;
     int v4_delay = 0, v6_delay = 0;
     int v4_task = 0, v6_task = 0;
@@ -1906,6 +1907,7 @@ static void parse_args(Config *c, int argc, char **argv) {
         else if (!strcmp(key, "v6-num") && val) v6_num = atoi(val);
         else if (!strcmp(key, "v6-code") && val) v6_code = atoi(val);
         else if (!strcmp(key, "baidu-code") && val) baidu_code = atoi(val);
+        else if ((!strcmp(key, "baidu-port") || !strcmp(key, "bd-port")) && val) parse_port_list(val, baidu_ports, MAX_MULTI_PORTS, &baidu_port_count);
         else if (!strcmp(key, "v6-domain") && val) snprintf(v6_domain, sizeof(v6_domain), "%s", val);
         else if (!strcmp(key, "v6-colo") && val) snprintf(v6_colo, sizeof(v6_colo), "%s", val);
         else if ((!strcmp(key, "v6-exclude-colo") || !strcmp(key, "v6-ex-colo")) && val) {
@@ -2245,9 +2247,15 @@ static void parse_args(Config *c, int argc, char **argv) {
     c->prof_baidu.ips_type = c->ips_type;
     snprintf(c->prof_baidu.name, sizeof(c->prof_baidu.name), "baidu");
     snprintf(c->prof_baidu.listen_addr, sizeof(c->prof_baidu.listen_addr), "%s", baidu_listen_val[0] ? baidu_listen_val : "0.0.0.0:5444");
-    memcpy(c->prof_baidu.ports, c->ports, sizeof(c->prof_baidu.ports));
-    c->prof_baidu.port_count = c->port_count > 0 ? c->port_count : 1;
-    c->prof_baidu.port = c->port;
+    if (baidu_port_count > 0) {
+        memcpy(c->prof_baidu.ports, baidu_ports, (size_t)baidu_port_count * sizeof(int));
+        c->prof_baidu.port_count = baidu_port_count;
+        c->prof_baidu.port = baidu_ports[0];
+    } else {
+        memcpy(c->prof_baidu.ports, c->ports, sizeof(c->prof_baidu.ports));
+        c->prof_baidu.port_count = c->port_count > 0 ? c->port_count : 1;
+        c->prof_baidu.port = c->port;
+    }
     c->prof_baidu.http_port = c->http_port;
     c->prof_baidu.delay_ms = c->delay_ms;
     c->prof_baidu.task = c->task;
@@ -2335,6 +2343,8 @@ static void log_current_config(const Config *c) {
             warn_msg("  [百度前置实例] 提示: 百度前置仅代理 TCP，纯 H3 模式下 UDP 始终走本机直连");
         }
         log_msg("    百度解析器 (-baidu-resolver): %s", c->baidu_resolver);
+        { char bpbuf[128]; format_port_list(c->prof_baidu.ports, c->prof_baidu.port_count, c->prof_baidu.port, bpbuf, sizeof(bpbuf));
+          log_msg("    TLS/QUIC目标端口: %s%s | HTTP目标端口: %d", bpbuf, c->prof_baidu.port_count > 1 ? " (多端口均衡)" : "", c->prof_baidu.http_port); }
         log_msg("    百度前置目标: %s:%d (候选数: %d) | 负载均衡: %s", c->baidu_domain, c->baidu_port, c->baidu_ipnum,
                 c->prof_baidu.balance >= 2 ? "Top-K 已启用" : "单IP主备");
         if (c->prof_baidu.balance >= 2) log_msg("    Top-K 槽位数 (-baidu-balance): %d", c->prof_baidu.balance);
@@ -12783,9 +12793,11 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 carrier_try_bind_cfd_multi(rt, use_h2, use_h3);
-                log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%d，非TLS目标端口：%d",
-                        carrier_display_name(rt->spec.mode), rt->spec.addr, proto_desc,
-                        rt->spec.prof.port, rt->spec.prof.http_port);
+                { char tls_pbuf[128];
+                  format_port_list(rt->spec.prof.ports, rt->spec.prof.port_count, rt->spec.prof.port, tls_pbuf, sizeof(tls_pbuf));
+                  log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%s，非TLS目标端口：%d",
+                          carrier_display_name(rt->spec.mode), rt->spec.addr, proto_desc,
+                          tls_pbuf, rt->spec.prof.http_port); }
                 if (carrier_start_threads(rt) == 0) {
                     started_count++;
                 } else {
