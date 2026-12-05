@@ -435,7 +435,9 @@ typedef struct {
     int ips_type;             /* 4 或 6 */
     char name[32];            /* "v4", "v6", "baidu" */
     char listen_addr[MAX_ADDR_LEN]; /* 本地监听地址 */
-    int port;                 /* TLS 转发目标端口 */
+    int port;                 /* TLS/QUIC 转发默认/主目标端口 */
+    int ports[16];            /* 多端口负载均衡列表 */
+    int port_count;           /* 有效端口数量 (1..16) */
     int http_port;            /* HTTP 转发目标端口 */
     int delay_ms;             /* 延迟上限 (ms) */
     int task;                 /* 并发扫描线程数 */
@@ -462,6 +464,7 @@ typedef struct {
     char v4_listen[MAX_ADDR_LEN], v6_listen[MAX_ADDR_LEN];
     char bind_if[MAX_NAME_LEN], baidu_resolver[MAX_RESOLVER_SPEC_LEN];
     int code, delay_ms, ipnum, ips_type, num, port, http_port, random_mode, task, health_log;
+    int ports[16], port_count;
     int stats_interval;       /* 三栈双协议运行指标输出间隔（秒），0=关闭。
                                * 与健康检查节奏解耦：健康检查本身是自适应的 10s/30s/60s，
                                * health_log 只控制「健康状态行」这类 debug 明细的输出频率。 */
@@ -507,6 +510,7 @@ typedef struct {
     int jitter_ms;
     int consecutive_fail;
     int64_t last_fail_ms;
+    int port;                 /* 该候选节点配对的目标 TLS/QUIC 端口 (0=使用默认 port) */
     struct sockaddr_storage addr; /* 二进制地址预解析，热路径免重复 inet_pton */
     socklen_t addr_len;
 } Result;
@@ -680,6 +684,9 @@ typedef struct {
     int get_req_len;
     int probe_port;
     int target_port;
+    int target_ports[16];
+    int target_port_count;
+    unsigned int port_salt;
     int is_tls;
     char probe_host[MAX_DOMAIN_LEN];
     char probe_path[MAX_PATH_LEN];
@@ -905,12 +912,15 @@ struct BaiduProxyPool {
 };
 
 #define MAX_BALANCE_SLOTS 16
+#define MAX_MULTI_PORTS 16
 
 typedef struct {
     Result *items;
     size_t len;
     size_t current_index;
     char current_ip[MAX_IP_LEN];
+    int current_port;
+    int multi_port;
     struct sockaddr_storage current_addr;
     socklen_t current_addr_len;
     atomic_int fast_fail_count;
@@ -1561,7 +1571,7 @@ static void usage(const char *p) {
     printf("  -delay=value              有效延迟毫秒上限 (default 300)\n");
     printf("  -ipnum=value              提取的有效 IP 数量 (default 20)\n");
     printf("  -num=value                单 IP 探测尝试次数 (default 5)\n");
-    printf("  -port=value               TLS 转发目标端口 (default 443)\n");
+    printf("  -port=value               TLS/QUIC 转发目标端口，支持逗号分隔多端口负载均衡，如 8443,2053 (default 443)\n");
     printf("  -http-port=value          非 TLS/HTTP 转发目标端口 (default 80)\n");
     printf("  -code=value               期望响应 HTTP 状态码 (默认缺省 0: 仅测连通性; 显式指定如 200 则做二次状态检测)\n");
     printf("  -domain=value             状态码检查域名地址 (default cloudflaremirrors.com/debian)\n");
@@ -1581,6 +1591,52 @@ static void usage(const char *p) {
     printf("  (若当前目录存在 doms.txt，将在启动与全局重扫时自动随机抽检 ipnum 个优选域名并发解析入池)\n");
     printf("  -isp=<mode>        运营商热库/缓存前缀隔离: auto(默认探测IPv4出口) | cm | ct | cu | off\n");
     printf("  注: 以上参数均支持 -v4- 或 -v6- 前缀实现精细化覆盖，如 -v6-code=200 -v4-delay=150\n");
+}
+
+static int parse_port_list(const char *val, int *out_ports, int max_ports, int *out_count) {
+    if (!val || !*val || !out_ports || max_ports <= 0) return 0;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", val);
+    int cnt = 0;
+    char *save = nullptr;
+    char *tok = strtok_r(buf, ",", &save);
+    while (tok && cnt < max_ports) {
+        trim_line(tok);
+        int p = atoi(tok);
+        if (p > 0 && p <= 65535) {
+            int dup = 0;
+            for (int i = 0; i < cnt; i++) {
+                if (out_ports[i] == p) { dup = 1; break; }
+            }
+            if (!dup) out_ports[cnt++] = p;
+        }
+        tok = strtok_r(nullptr, ",", &save);
+    }
+    if (out_count) *out_count = cnt;
+    return cnt;
+}
+
+static void format_port_list(const int *ports, int count, int fallback_port, char *buf, size_t sz) {
+    if (!buf || sz == 0) return;
+    buf[0] = '\0';
+    if (!ports || count <= 0) {
+        snprintf(buf, sz, "%d", fallback_port > 0 ? fallback_port : 443);
+        return;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < count; i++) {
+        if (ports[i] <= 0) continue;
+        int w = snprintf(buf + pos, sz - pos, "%s%d", pos > 0 ? "," : "", ports[i]);
+        if (w <= 0) break;
+        if ((size_t)w >= sz - pos) { pos = sz - 1; break; }
+        pos += (size_t)w;
+    }
+    if (pos == 0) snprintf(buf, sz, "%d", fallback_port > 0 ? fallback_port : 443);
+}
+
+static inline int result_eff_port(const Result *r, int fallback_port) {
+    if (r && r->port > 0) return r->port;
+    return (fallback_port > 0) ? fallback_port : 443;
 }
 
 static int parse_bool(const char *v) {
@@ -1671,6 +1727,8 @@ static void cfg_defaults(Config *c) {
     c->ips_type = 4;
     c->num = 5;
     c->port = 443;
+    c->ports[0] = 443;
+    c->port_count = 1;
     c->http_port = 80;
     c->random_mode = 1;
     c->v6_split = 54;
@@ -1717,7 +1775,8 @@ static void parse_args(Config *c, int argc, char **argv) {
     (void)cfd_port; (void)cfd_delay; (void)cfd_task; (void)cfd_ipnum; (void)cfd_num;
     (void)cfd_h2; (void)cfd_h3; (void)cfd_listen_val;
 
-    int v4_port = 0, v6_port = 0;
+    int v4_ports[MAX_MULTI_PORTS] = {0}, v4_port_count = 0;
+    int v6_ports[MAX_MULTI_PORTS] = {0}, v6_port_count = 0;
     int v4_http_port = 0, v6_http_port = 0;
     int v4_delay = 0, v6_delay = 0;
     int v4_task = 0, v6_task = 0;
@@ -1824,7 +1883,7 @@ static void parse_args(Config *c, int argc, char **argv) {
             if (!dup && c->listen_order_len < 3) c->listen_order[c->listen_order_len++] = kind;
         }
         /* v4 专属覆盖参数 */
-        else if (!strcmp(key, "v4-port") && val) v4_port = atoi(val);
+        else if (!strcmp(key, "v4-port") && val) parse_port_list(val, v4_ports, MAX_MULTI_PORTS, &v4_port_count);
         else if (!strcmp(key, "v4-http-port") && val) v4_http_port = atoi(val);
         else if (!strcmp(key, "v4-delay") && val) v4_delay = atoi(val);
         else if (!strcmp(key, "v4-task") && val) v4_task = atoi(val);
@@ -1839,7 +1898,7 @@ static void parse_args(Config *c, int argc, char **argv) {
         } else if (!strcmp(key, "v4-random")) v4_random = parse_bool(val);
 
         /* v6 专属覆盖参数 */
-        else if (!strcmp(key, "v6-port") && val) v6_port = atoi(val);
+        else if (!strcmp(key, "v6-port") && val) parse_port_list(val, v6_ports, MAX_MULTI_PORTS, &v6_port_count);
         else if (!strcmp(key, "v6-http-port") && val) v6_http_port = atoi(val);
         else if (!strcmp(key, "v6-delay") && val) v6_delay = atoi(val);
         else if (!strcmp(key, "v6-task") && val) v6_task = atoi(val);
@@ -1889,7 +1948,10 @@ static void parse_args(Config *c, int argc, char **argv) {
             c->log_level = LOG_DEBUG;
             snprintf(c->log_name, sizeof(c->log_name), "debug");
         } else if (!strcmp(key, "num") && val) c->num = atoi(val);
-        else if (!strcmp(key, "port") && val) c->port = atoi(val);
+        else if (!strcmp(key, "port") && val) {
+            int n = parse_port_list(val, c->ports, MAX_MULTI_PORTS, &c->port_count);
+            if (n > 0) c->port = c->ports[0];
+        }
         else if (!strcmp(key, "http-port") && val) c->http_port = atoi(val);
         else if (!strcmp(key, "random")) c->random_mode = parse_bool(val);
         else if (!strcmp(key, "task") && val) c->task = atoi(val);
@@ -2097,7 +2159,15 @@ static void parse_args(Config *c, int argc, char **argv) {
     c->prof_v4.ips_type = 4;
     snprintf(c->prof_v4.name, sizeof(c->prof_v4.name), "v4");
     snprintf(c->prof_v4.listen_addr, sizeof(c->prof_v4.listen_addr), "%s", v4_listen_val[0] ? v4_listen_val : "0.0.0.0:4443");
-    c->prof_v4.port = v4_port > 0 ? v4_port : c->port;
+    if (v4_port_count > 0) {
+        memcpy(c->prof_v4.ports, v4_ports, (size_t)v4_port_count * sizeof(int));
+        c->prof_v4.port_count = v4_port_count;
+        c->prof_v4.port = v4_ports[0];
+    } else {
+        memcpy(c->prof_v4.ports, c->ports, sizeof(c->prof_v4.ports));
+        c->prof_v4.port_count = c->port_count > 0 ? c->port_count : 1;
+        c->prof_v4.port = c->port;
+    }
     c->prof_v4.http_port = v4_http_port > 0 ? v4_http_port : c->http_port;
     c->prof_v4.delay_ms = v4_delay > 0 ? v4_delay : c->delay_ms;
     c->prof_v4.task = v4_task > 0 ? v4_task : c->task;
@@ -2133,7 +2203,15 @@ static void parse_args(Config *c, int argc, char **argv) {
     c->prof_v6.ips_type = 6;
     snprintf(c->prof_v6.name, sizeof(c->prof_v6.name), "v6");
     snprintf(c->prof_v6.listen_addr, sizeof(c->prof_v6.listen_addr), "%s", v6_listen_val[0] ? v6_listen_val : "[::]:6443");
-    c->prof_v6.port = v6_port > 0 ? v6_port : c->port;
+    if (v6_port_count > 0) {
+        memcpy(c->prof_v6.ports, v6_ports, (size_t)v6_port_count * sizeof(int));
+        c->prof_v6.port_count = v6_port_count;
+        c->prof_v6.port = v6_ports[0];
+    } else {
+        memcpy(c->prof_v6.ports, c->ports, sizeof(c->prof_v6.ports));
+        c->prof_v6.port_count = c->port_count > 0 ? c->port_count : 1;
+        c->prof_v6.port = c->port;
+    }
     c->prof_v6.http_port = v6_http_port > 0 ? v6_http_port : c->http_port;
     c->prof_v6.delay_ms = v6_delay > 0 ? v6_delay : c->delay_ms;
     c->prof_v6.task = v6_task > 0 ? v6_task : c->task;
@@ -2167,6 +2245,8 @@ static void parse_args(Config *c, int argc, char **argv) {
     c->prof_baidu.ips_type = c->ips_type;
     snprintf(c->prof_baidu.name, sizeof(c->prof_baidu.name), "baidu");
     snprintf(c->prof_baidu.listen_addr, sizeof(c->prof_baidu.listen_addr), "%s", baidu_listen_val[0] ? baidu_listen_val : "0.0.0.0:5444");
+    memcpy(c->prof_baidu.ports, c->ports, sizeof(c->prof_baidu.ports));
+    c->prof_baidu.port_count = c->port_count > 0 ? c->port_count : 1;
     c->prof_baidu.port = c->port;
     c->prof_baidu.http_port = c->http_port;
     c->prof_baidu.delay_ms = c->delay_ms;
@@ -2191,6 +2271,8 @@ static void parse_args(Config *c, int argc, char **argv) {
     snprintf(c->prof_cfd.listen_addr, sizeof(c->prof_cfd.listen_addr), "%s", cfd_listen_val[0] ? cfd_listen_val : "127.0.0.1:7844");
     snprintf(c->prof_cfd.cfd_file, sizeof(c->prof_cfd.cfd_file), "%s", c->cfd_file);
     c->prof_cfd.port = cfd_port > 0 ? cfd_port : 7844;
+    c->prof_cfd.ports[0] = c->prof_cfd.port;
+    c->prof_cfd.port_count = 1;
     c->prof_cfd.http_port = c->prof_cfd.port;
     c->prof_cfd.delay_ms = cfd_delay > 0 ? cfd_delay : c->delay_ms;
     c->prof_cfd.task = cfd_task > 0 ? cfd_task : c->task;
@@ -2218,7 +2300,8 @@ static void log_current_config(const Config *c) {
     if (c->prof_v4.enabled) {
         log_msg("  [IPv4 转发实例] 监听地址: %s | 协议: %s", c->prof_v4.listen_addr,
                 (c->prof_v4.enable_h2 && c->prof_v4.enable_h3) ? "H2+H3" : (c->prof_v4.enable_h2 ? "仅H2" : "仅H3"));
-        log_msg("    TLS目标端口: %d | HTTP目标端口: %d", c->prof_v4.port, c->prof_v4.http_port);
+        { char pbuf[128]; format_port_list(c->prof_v4.ports, c->prof_v4.port_count, c->prof_v4.port, pbuf, sizeof(pbuf));
+          log_msg("    TLS/QUIC目标端口: %s%s | HTTP目标端口: %d", pbuf, c->prof_v4.port_count > 1 ? " (多端口均衡)" : "", c->prof_v4.http_port); }
         log_msg("    并发扫描线程: %d | 延迟上限: %d ms | 候选IP保留: %d", c->prof_v4.task, c->prof_v4.delay_ms, c->prof_v4.ipnum);
         log_msg("    状态码校验 (-code): %s", c->prof_v4.code > 0 ? "启用" : "未启用 (仅测连通性)");
         if (c->prof_v4.code > 0) log_msg("    期望状态码: %d (域名: %s)", c->prof_v4.code, c->prof_v4.domain);
@@ -2232,7 +2315,8 @@ static void log_current_config(const Config *c) {
     if (c->prof_v6.enabled) {
         log_msg("  [IPv6 转发实例] 监听地址: %s | 协议: %s", c->prof_v6.listen_addr,
                 (c->prof_v6.enable_h2 && c->prof_v6.enable_h3) ? "H2+H3" : (c->prof_v6.enable_h2 ? "仅H2" : "仅H3"));
-        log_msg("    TLS目标端口: %d | HTTP目标端口: %d", c->prof_v6.port, c->prof_v6.http_port);
+        { char pbuf[128]; format_port_list(c->prof_v6.ports, c->prof_v6.port_count, c->prof_v6.port, pbuf, sizeof(pbuf));
+          log_msg("    TLS/QUIC目标端口: %s%s | HTTP目标端口: %d", pbuf, c->prof_v6.port_count > 1 ? " (多端口均衡)" : "", c->prof_v6.http_port); }
         log_msg("    并发扫描线程: %d | 延迟上限: %d ms | 候选IP保留: %d", c->prof_v6.task, c->prof_v6.delay_ms, c->prof_v6.ipnum);
         log_msg("    IPv6 子网切分 (-v6-split): /%d (单行上限 1024 样本，文件子网更小或完整 IP 按原粒度)", c->prof_v6.v6_split);
         log_msg("    状态码校验 (-code): %s", c->prof_v6.code > 0 ? "启用" : "未启用 (仅测连通性)");
@@ -2274,8 +2358,9 @@ static void log_current_config(const Config *c) {
     }
 
     if (!c->prof_v4.enabled && !c->prof_v6.enabled && !c->prof_baidu.enabled && !c->prof_cfd.enabled) {
-        log_msg("  [CLI 单次测速模式] IP 类型: IPv%d | 端口: %d | 并发线程: %d | 延迟上限: %d ms",
-                c->ips_type, c->port, c->task, c->delay_ms);
+        char pbuf[128]; format_port_list(c->ports, c->port_count, c->port, pbuf, sizeof(pbuf));
+        log_msg("  [CLI 单次测速模式] IP 类型: IPv%d | 端口: %s | 并发线程: %d | 延迟上限: %d ms",
+                c->ips_type, pbuf, c->task, c->delay_ms);
         if (c->ips_type == 6) {
             log_msg("    IPv6 子网切分 (-v6-split): /%d (单行上限 1024 样本，文件子网更小或完整 IP 按原粒度)", c->v6_split);
         }
@@ -5915,13 +6000,16 @@ static void *scan_worker(void *arg) {
     const char *get_req = ctx->get_req;
     int get_req_len = ctx->get_req_len;
     int probe_port = ctx->probe_port;
-    int target_port = ctx->target_port;
-    int is_tls = ctx->is_tls;
     int hdr_timeout = ctx->hdr_timeout;
 
     while (atomic_load(&g_running)) {
         size_t idx = atomic_fetch_add(&ctx->index, 1);
         if (idx >= ctx->total || !atomic_load(&g_running)) break;
+        int target_port = (ctx->target_port_count > 1)
+                              ? ctx->target_ports[(idx + ctx->port_salt) % (size_t)ctx->target_port_count]
+                              : ctx->target_port;
+        if (target_port <= 0) target_port = 443;
+        int is_tls = !is_cleartext_port(target_port) && ctx->proxy_pool == nullptr;
 
         /* 从 CidrList 按需生成 IP */
         char ip[MAX_IP_LEN];
@@ -6254,6 +6342,7 @@ static void *scan_worker(void *arg) {
         Result r;
         memset(&r, 0, sizeof(r));
         snprintf(r.ip, sizeof(r.ip), "%s", ip);
+        r.port = target_port;
         r.addr = target_sa;
         r.addr_len = target_salen;
         snprintf(r.data_center, sizeof(r.data_center), "%s", best_colo);
@@ -6345,12 +6434,27 @@ static int cmp_result(const void *a, const void *b) {
     if (ra->latency_ms != rb->latency_ms) return ra->latency_ms - rb->latency_ms;
     return ra->loss_rate - rb->loss_rate;
 }
+#if CFNAT_IS_C23
+typedef enum : uint8_t {
+    HC_LIGHT = 0,   /* 仅 TCP 握手 */
+    HC_MEDIUM,      /* TCP + 首字节响应 */
+    HC_FULL         /* TCP + HTTP 完整探测 */
+} HealthCheckLevel;
+#else
+typedef enum {
+    HC_LIGHT = 0,   /* 仅 TCP 握手 */
+    HC_MEDIUM,      /* TCP + 首字节响应 */
+    HC_FULL         /* TCP + HTTP 完整探测 */
+} HealthCheckLevel;
+#endif
 CFNAT_NODISCARD static int health_check_ip(const char *ip, BaiduProxyPool *proxy_pool);
 CFNAT_NODISCARD static int carrier_health_check_ip(CarrierRuntime *rt, const char *ip);
+CFNAT_NODISCARD static int carrier_health_check_ip_port(CarrierRuntime *rt, const char *ip, int port, HealthCheckLevel level, int *out_lat);
 static int ip_same_subnet(const char *a, const char *b);
 typedef struct {
     char ip[MAX_IP_LEN];
     char colo[MAX_COLO_LEN];
+    int port;
     int lat_ms;
     int active;
 } BalSlotSnap;
@@ -6591,6 +6695,24 @@ static ResultList load_candidate_cache_for_profile(const char *path, const Profi
     }
     fclose(fp);
     qsort(rl.items, rl.len, sizeof(Result), cmp_result);
+    if (rl.len > 0 && prof && !prof->is_cfd) {
+        if (prof->port_count > 1) {
+            int pc = prof->port_count > MAX_MULTI_PORTS ? MAX_MULTI_PORTS : prof->port_count;
+            int shuf[MAX_MULTI_PORTS];
+            memcpy(shuf, prof->ports, (size_t)pc * sizeof(int));
+            for (int k = pc - 1; k > 0; k--) {
+                int j = (int)(rand_u64() % (uint64_t)(k + 1));
+                int tmp = shuf[k]; shuf[k] = shuf[j]; shuf[j] = tmp;
+            }
+            for (size_t i = 0; i < rl.len; i++) {
+                rl.items[i].port = shuf[i % (size_t)pc];
+            }
+        } else if (prof->port > 0) {
+            for (size_t i = 0; i < rl.len; i++) {
+                rl.items[i].port = prof->port;
+            }
+        }
+    }
     if (rl.len > 0) log_msg("已读取候选缓存 %s，共 %zu 个（v%d格式），开始快速健康检查", path, rl.len, is_v2 ? 2 : 1);
     return rl;
 }
@@ -6778,27 +6900,28 @@ static size_t quic_batch_probe(CarrierRuntime *rt, socket_t fd4, socket_t fd6, i
         socket_t sfd = is_v6 ? fd6 : fd4;
         if (cfnat_socket_invalid(sfd)) continue;
 
+        int item_port = result_eff_port(&items[i].res, target_port);
         if (items[i].addr_len > 0) {
-            if (is_v6) ((struct sockaddr_in6 *)&items[i].addr)->sin6_port = htons((uint16_t)target_port);
-            else ((struct sockaddr_in *)&items[i].addr)->sin_port = htons((uint16_t)target_port);
+            if (is_v6) ((struct sockaddr_in6 *)&items[i].addr)->sin6_port = htons((uint16_t)item_port);
+            else ((struct sockaddr_in *)&items[i].addr)->sin_port = htons((uint16_t)item_port);
         } else if (items[i].res.addr_len > 0) {
             items[i].addr = items[i].res.addr;
             items[i].addr_len = items[i].res.addr_len;
-            if (is_v6) ((struct sockaddr_in6 *)&items[i].addr)->sin6_port = htons((uint16_t)target_port);
-            else ((struct sockaddr_in *)&items[i].addr)->sin_port = htons((uint16_t)target_port);
+            if (is_v6) ((struct sockaddr_in6 *)&items[i].addr)->sin6_port = htons((uint16_t)item_port);
+            else ((struct sockaddr_in *)&items[i].addr)->sin_port = htons((uint16_t)item_port);
         } else {
             if (is_v6) {
                 struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)&items[i].addr;
                 memset(sa6, 0, sizeof(*sa6));
                 sa6->sin6_family = AF_INET6;
-                sa6->sin6_port = htons((uint16_t)target_port);
+                sa6->sin6_port = htons((uint16_t)item_port);
                 inet_pton(AF_INET6, items[i].res.ip, &sa6->sin6_addr);
                 items[i].addr_len = sizeof(struct sockaddr_in6);
             } else {
                 struct sockaddr_in *sa4 = (struct sockaddr_in *)&items[i].addr;
                 memset(sa4, 0, sizeof(*sa4));
                 sa4->sin_family = AF_INET;
-                sa4->sin_port = htons((uint16_t)target_port);
+                sa4->sin_port = htons((uint16_t)item_port);
                 inet_pton(AF_INET, items[i].res.ip, &sa4->sin_addr);
                 items[i].addr_len = sizeof(struct sockaddr_in);
             }
@@ -7136,7 +7259,8 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
     int canary_lat = 0;
     for (size_t c = 0; c < canary_tries && atomic_load(&g_running); c++) {
         int c_lat = 0;
-        if (quic_probe_ip(tcp_results[c].ip, target_port, timeout_ms, &c_lat)) {
+        int c_port = result_eff_port(&tcp_results[c], target_port);
+        if (quic_probe_ip(tcp_results[c].ip, c_port, timeout_ms, &c_lat)) {
             canary_ok = 1;
             canary_idx = c;
             canary_lat = c_lat;
@@ -7220,7 +7344,8 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
                 for (int r = 0; r < probe_rounds && atomic_load(&g_running); r++) {
                     if (r > 0 && sleep_interruptible_ms(120) != 0) break;
                     int lat = 0;
-                    if (quic_probe_ip(tcp_results[i].ip, target_port, timeout_ms, &lat)) {
+                    int i_port = result_eff_port(&tcp_results[i], target_port);
+                    if (quic_probe_ip(tcp_results[i].ip, i_port, timeout_ms, &lat)) {
                         ok_cnt++;
                         total_lat += lat;
                         min_lat = (lat < min_lat) ? lat : min_lat;
@@ -7446,6 +7571,11 @@ static ResultList filter_udp_candidates_from_tcp(CarrierRuntime *rt, const Resul
                 }
             }
         }
+        if (rt->spec.prof.port_count > 1) {
+            merged[mlen].port = rt->spec.prof.ports[mlen % (size_t)rt->spec.prof.port_count];
+        } else if (rt->spec.prof.port > 0) {
+            merged[mlen].port = rt->spec.prof.port;
+        }
         result_init_addr(&merged[mlen]);
         mlen++;
     }
@@ -7482,7 +7612,7 @@ static void *cache_probe_worker(void *arg) {
     if (t->is_udp) {
         t->ok = quic_probe_ip(t->ip, t->port, t->delay_ms, &t->lat) ? 1 : 0;
     } else {
-        t->ok = carrier_health_check_ip(t->rt, t->ip) ? 1 : 0;
+        t->ok = carrier_health_check_ip_port(t->rt, t->ip, t->port, HC_FULL, &t->lat) ? 1 : 0;
     }
     return nullptr;
 }
@@ -7490,10 +7620,13 @@ static void *cache_probe_worker(void *arg) {
 static size_t cache_quick_check_parallel(CarrierRuntime *rt, const Result *items, size_t len, int is_udp, int port, int delay_ms) {
     size_t n = len < CACHE_QUICK_CHECK_COUNT ? len : CACHE_QUICK_CHECK_COUNT;
     if (n == 0) return (size_t)-1;
+    int def_port = (port > 0) ? port : ((rt && rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port);
+    if (def_port <= 0) def_port = 443;
     CacheProbeTask tasks[CACHE_QUICK_CHECK_COUNT];
     pthread_t tids[CACHE_QUICK_CHECK_COUNT] = {0};
     for (size_t i = 0; i < n; i++) {
-        tasks[i] = (CacheProbeTask){ .rt = rt, .ip = items[i].ip, .is_udp = is_udp, .port = port, .delay_ms = delay_ms, .ok = 0, .lat = 0 };
+        int item_port = result_eff_port(&items[i], def_port);
+        tasks[i] = (CacheProbeTask){ .rt = rt, .ip = items[i].ip, .is_udp = is_udp, .port = item_port, .delay_ms = delay_ms, .ok = 0, .lat = 0 };
         if (i > 0 && create_small_thread(&tids[i], cache_probe_worker, &tasks[i]) != 0) {
             tids[i] = 0;
             cache_probe_worker(&tasks[i]);
@@ -7586,6 +7719,11 @@ static int carrier_try_use_candidate_caches(CarrierRuntime *rt) {
                     for (size_t si = 0; si < u_seeds.len; si++) {
                         snprintf(seed_res[si].ip, sizeof(seed_res[si].ip), "%s", u_seeds.items[si]);
                         snprintf(seed_res[si].data_center, sizeof(seed_res[si].data_center), "UNK");
+                        if (rt->spec.prof.port_count > 1) {
+                            seed_res[si].port = rt->spec.prof.ports[si % (size_t)rt->spec.prof.port_count];
+                        } else if (rt->spec.prof.port > 0) {
+                            seed_res[si].port = rt->spec.prof.port;
+                        }
                         result_init_addr(&seed_res[si]);
                     }
                     ResultList fresh_udp = filter_udp_candidates_from_tcp(rt, seed_res, u_seeds.len, target_ipnum);
@@ -7817,9 +7955,19 @@ static ResultList scan_ips(StringList *ips, CidrList *cidrs, Config *cfg, BaiduP
         .scan_start_ms = now_ms(),
         .probe_port = probe_port,
         .target_port = target_port,
+        .target_port_count = 1,
+        .port_salt = (unsigned int)(rand_u64() & 0xffffffffu),
         .is_tls = is_tls,
         .hdr_timeout = hdr_timeout
     };
+    if (!cfg->cfd_mode && cfg->port_count > 1) {
+        int pc = cfg->port_count > MAX_MULTI_PORTS ? MAX_MULTI_PORTS : cfg->port_count;
+        memcpy(ctx.target_ports, cfg->ports, (size_t)pc * sizeof(int));
+        ctx.target_port_count = pc;
+    } else {
+        ctx.target_ports[0] = target_port;
+        ctx.target_port_count = 1;
+    }
     snprintf(ctx.probe_host, sizeof(ctx.probe_host), "%s", probe_host);
     snprintf(ctx.probe_path, sizeof(ctx.probe_path), "%s", probe_path);
     ctx.head_req_len = snprintf(ctx.head_req, sizeof(ctx.head_req),
@@ -8213,10 +8361,17 @@ static void *connection_thread(void *arg) {
              cc->conn_id, carrier_name,
              is_tls ? "TLS" : "非TLS", cc->ip, target_port);
 
+    int live_dial_to = cc->delay_ms > 0 ? cc->delay_ms : 300;
+    if (live_dial_to < 800) {
+        live_dial_to = (live_dial_to >= 300) ? (live_dial_to * 2) : 800;
+        if (live_dial_to < 800) live_dial_to = 800;
+    }
+    if (live_dial_to > 2500) live_dial_to = 2500;
+
     if (cc->use_mixed) {
         for (int i = 0; i < cc->num; i++) {
             int lat = 0;
-            socket_t fd = dial_target_with_proxy_sa(cc->ip, &cc->ip_addr, cc->ip_addr_len, target_port, cc->delay_ms, nullptr, &lat);
+            socket_t fd = dial_target_with_proxy_sa(cc->ip, &cc->ip_addr, cc->ip_addr_len, target_port, live_dial_to, nullptr, &lat);
             if (cfnat_socket_valid(fd)) {
                 upstream = fd;
                 best = lat;
@@ -8227,7 +8382,7 @@ static void *connection_thread(void *arg) {
         if (cfnat_socket_invalid(upstream) && cc->proxy_pool) {
             for (int i = 0; i < cc->num; i++) {
                 int lat = 0;
-                socket_t fd = dial_target_with_proxy_sa(cc->ip, &cc->ip_addr, cc->ip_addr_len, target_port, cc->delay_ms, cc->proxy_pool, &lat);
+                socket_t fd = dial_target_with_proxy_sa(cc->ip, &cc->ip_addr, cc->ip_addr_len, target_port, live_dial_to, cc->proxy_pool, &lat);
                 if (cfnat_socket_valid(fd)) {
                     upstream = fd;
                     best = lat;
@@ -8241,6 +8396,7 @@ static void *connection_thread(void *arg) {
             char try_ip[MAX_IP_LEN];
             struct sockaddr_storage try_sa = {0};
             socklen_t try_salen = 0;
+            int try_port = target_port;
             size_t try_idx = 0;
             if (i == 0 || !cc->runtime || !atomic_load(&g_running)) {
                 snprintf(try_ip, sizeof(try_ip), "%s", cc->ip);
@@ -8249,11 +8405,38 @@ static void *connection_thread(void *arg) {
             } else {
                 pthread_mutex_lock(&cc->runtime->candidates.mu);
                 size_t len = cc->runtime->candidates.len;
+                int picked = 0;
                 if (len > 1) {
-                    try_idx = (cc->runtime->candidates.current_index + (size_t)i) % len;
+                    /* 优先从 Top-K 健康槽位或池内健康节点中挑选不同的备用 IP */
+                    for (int s = 0; s < cc->runtime->candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
+                        size_t bidx = cc->runtime->candidates.bal_slots[(s + i - 1) % cc->runtime->candidates.bal_count];
+                        if (bidx < len && cc->runtime->candidates.items[bidx].consecutive_fail == 0 &&
+                            strcmp(cc->runtime->candidates.items[bidx].ip, cc->ip) != 0) {
+                            try_idx = bidx;
+                            picked = 1;
+                            break;
+                        }
+                    }
+                    if (!picked) {
+                        for (size_t step = 0; step < len; step++) {
+                            size_t cidx = (cc->runtime->candidates.current_index + (size_t)i + step) % len;
+                            if (cc->runtime->candidates.items[cidx].consecutive_fail == 0 &&
+                                strcmp(cc->runtime->candidates.items[cidx].ip, cc->ip) != 0) {
+                                try_idx = cidx;
+                                picked = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (!picked) {
+                        try_idx = (cc->runtime->candidates.current_index + (size_t)i) % len;
+                    }
                     snprintf(try_ip, sizeof(try_ip), "%s", cc->runtime->candidates.items[try_idx].ip);
                     try_sa = cc->runtime->candidates.items[try_idx].addr;
                     try_salen = cc->runtime->candidates.items[try_idx].addr_len;
+                    if (is_tls && cc->runtime->candidates.items[try_idx].port > 0) {
+                        try_port = cc->runtime->candidates.items[try_idx].port;
+                    }
                 } else {
                     snprintf(try_ip, sizeof(try_ip), "%s", cc->ip);
                     try_sa = cc->ip_addr;
@@ -8262,26 +8445,37 @@ static void *connection_thread(void *arg) {
                 pthread_mutex_unlock(&cc->runtime->candidates.mu);
             }
             int lat = 0;
-            socket_t fd = dial_target_with_proxy_sa(try_ip, &try_sa, try_salen, target_port, cc->delay_ms, cc->proxy_pool, &lat);
+            socket_t fd = dial_target_with_proxy_sa(try_ip, &try_sa, try_salen, try_port, live_dial_to, cc->proxy_pool, &lat);
             if (cfnat_socket_valid(fd)) {
                 upstream = fd;
                 best = lat;
+                target_port = try_port;
+                if (is_tls) cc->tls_port = try_port;
                 if (i > 0 && cc->runtime && atomic_load(&g_running) && strcmp(try_ip, cc->ip) != 0) {
                     if (cc->runtime->spec.prof.balance >= 2) {
                         carrier_release_tcp_ip_slot(cc->runtime, cc->ip);
                         snprintf(cc->ip, sizeof(cc->ip), "%s", try_ip);
                         cc->ip_addr = try_sa;
                         cc->ip_addr_len = try_salen;
-                        debug_msg("[TCP/H2] [%s] 单连接握手超时，临时回退至备用 IP: %s (延迟 %d ms)",
-                                  carrier_name, try_ip, best);
+                        pthread_mutex_lock(&cc->runtime->candidates.mu);
+                        for (int s = 0; s < cc->runtime->candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
+                            size_t bidx = cc->runtime->candidates.bal_slots[s];
+                            if (bidx < cc->runtime->candidates.len && strcmp(cc->runtime->candidates.items[bidx].ip, try_ip) == 0) {
+                                cc->runtime->candidates.bal_active[s]++;
+                                break;
+                            }
+                        }
+                        pthread_mutex_unlock(&cc->runtime->candidates.mu);
+                        debug_msg("[TCP/H2] [%s] 单连接握手超时，临时回退至备用 IP: %s:%d (延迟 %d ms)",
+                                  carrier_name, try_ip, target_port, best);
                     } else {
                         snprintf(cc->ip, sizeof(cc->ip), "%s", try_ip);
                         cc->ip_addr = try_sa;
                         cc->ip_addr_len = try_salen;
                         carrier_set_current_candidate(cc->runtime, try_idx);
                         atomic_store(&cc->runtime->candidates.cache_valid, 1);
-                        log_msg("[TCP/H2] [%s] 首选节点握手超时，已实时无缝切换至备用 IP: %s (延迟 %d ms)",
-                                carrier_name, try_ip, best);
+                        log_msg("[TCP/H2] [%s] 首选节点握手超时，已实时无缝切换至备用 IP: %s:%d (延迟 %d ms)",
+                                carrier_name, try_ip, target_port, best);
                         atomic_fetch_add_explicit(&cc->runtime->tcp_switch_count, 1, memory_order_relaxed);
                     }
                 }
@@ -8392,27 +8586,12 @@ out:
     return nullptr;
 }
 
-/* P1-HC: 健康检查级别 */
-#if CFNAT_IS_C23
-typedef enum : uint8_t {
-    HC_LIGHT = 0,   /* 仅 TCP 握手 */
-    HC_MEDIUM,      /* TCP + 首字节响应 */
-    HC_FULL         /* TCP + HTTP 完整探测 */
-} HealthCheckLevel;
-#else
-typedef enum {
-    HC_LIGHT = 0,   /* 仅 TCP 握手 */
-    HC_MEDIUM,      /* TCP + 首字节响应 */
-    HC_FULL         /* TCP + HTTP 完整探测 */
-} HealthCheckLevel;
-#endif
-
-static int carrier_probe_and_check(CarrierRuntime *rt, socket_t fd, int timeout_ms) {
+static int carrier_probe_and_check(CarrierRuntime *rt, socket_t fd, int target_port, int timeout_ms) {
     if (rt && rt->spec.is_cfd) {
         close(fd);
         return 1;
     }
-    int target_port = (rt && rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port;
+    if (target_port <= 0) target_port = (rt && rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port;
     if (target_port <= 0) target_port = 443;
     int is_cleartext = is_cleartext_port(target_port);
     const char *domain_cfg = (rt && rt->spec.prof.domain[0]) ? rt->spec.prof.domain : g_cfg.domain;
@@ -8427,10 +8606,26 @@ static int carrier_probe_and_check(CarrierRuntime *rt, socket_t fd, int timeout_
     return ok;
 }
 
-/* P1-HC: 增强 carrier 健康检查，支持级别参数，无锁采集延迟 */
-CFNAT_NODISCARD static int carrier_health_check_ip_level(CarrierRuntime *rt, const char *ip, HealthCheckLevel level, int *out_lat) {
+/* P1-HC: 增强 carrier 健康检查，支持指定端口与级别参数 */
+CFNAT_NODISCARD static int carrier_health_check_ip_port(CarrierRuntime *rt, const char *ip, int port, HealthCheckLevel level, int *out_lat) {
     if (!rt || !ip || !*ip) return 0;
-    int target_port = (rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port;
+    int target_port = port;
+    if (target_port <= 0) {
+        pthread_mutex_lock(&rt->candidates.mu);
+        if (rt->candidates.current_ip[0] && strcmp(rt->candidates.current_ip, ip) == 0 && rt->candidates.current_port > 0) {
+            target_port = rt->candidates.current_port;
+        } else {
+            for (size_t i = 0; i < rt->candidates.len; i++) {
+                if (strcmp(rt->candidates.items[i].ip, ip) == 0 && rt->candidates.items[i].port > 0) {
+                    target_port = rt->candidates.items[i].port;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&rt->candidates.mu);
+    }
+    if (target_port <= 0) target_port = (rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port;
+    if (target_port <= 0) target_port = 443;
     int timeout_ms = (rt->spec.prof.delay_ms > 0) ? rt->spec.prof.delay_ms : g_cfg.delay_ms;
     /* HC_MEDIUM 使用更紧凑的 800ms 超时执行轻量首字节响应探测，HC_FULL 执行完整周期探测 */
     int probe_timeout = (level == HC_MEDIUM) ? (timeout_ms > 800 ? 800 : timeout_ms) : timeout_ms;
@@ -8446,7 +8641,7 @@ CFNAT_NODISCARD static int carrier_health_check_ip_level(CarrierRuntime *rt, con
                 return 1;
             }
             long probe_t0 = now_ms();
-            if (carrier_probe_and_check(rt, fd, probe_timeout)) {
+            if (carrier_probe_and_check(rt, fd, target_port, probe_timeout)) {
                 /* 与扫描口径一致：上报「建连 + TLS/首字节」的完整往返，而非仅 CONNECT 时间 */
                 if (out_lat) *out_lat = latency + (int)(now_ms() - probe_t0);
                 return 1;
@@ -8461,7 +8656,7 @@ CFNAT_NODISCARD static int carrier_health_check_ip_level(CarrierRuntime *rt, con
                     return 1;
                 }
                 long probe_t1 = now_ms();
-                if (carrier_probe_and_check(rt, fd, probe_timeout)) {
+                if (carrier_probe_and_check(rt, fd, target_port, probe_timeout)) {
                     if (out_lat) *out_lat = latency + (int)(now_ms() - probe_t1);
                     return 1;
                 }
@@ -8481,15 +8676,19 @@ CFNAT_NODISCARD static int carrier_health_check_ip_level(CarrierRuntime *rt, con
         return 1;
     }
     long probe_t2 = now_ms();
-    if (carrier_probe_and_check(rt, fd, probe_timeout)) {
+    if (carrier_probe_and_check(rt, fd, target_port, probe_timeout)) {
         if (out_lat) *out_lat = latency + (int)(now_ms() - probe_t2);
         return 1;
     }
     return 0;
 }
 
+CFNAT_NODISCARD static inline int carrier_health_check_ip_level(CarrierRuntime *rt, const char *ip, HealthCheckLevel level, int *out_lat) {
+    return carrier_health_check_ip_port(rt, ip, 0, level, out_lat);
+}
+
 CFNAT_NODISCARD static inline int carrier_health_check_ip(CarrierRuntime *rt, const char *ip) {
-    return carrier_health_check_ip_level(rt, ip, HC_FULL, nullptr);
+    return carrier_health_check_ip_port(rt, ip, 0, HC_FULL, nullptr);
 }
 
 static int pool_snapshot_balance_slots_locked(const CandidatePool *pool, BalSlotSnap *out, int max_out) {
@@ -8504,6 +8703,7 @@ static int pool_snapshot_balance_slots_locked(const CandidatePool *pool, BalSlot
             const Result *it = &pool->items[idx];
             snprintf(out[n].ip, sizeof(out[n].ip), "%s", it->ip);
             snprintf(out[n].colo, sizeof(out[n].colo), "%s", it->data_center[0] ? it->data_center : "UNK");
+            out[n].port = (pool->multi_port && it->port > 0) ? it->port : 0;
             out[n].lat_ms = (it->ewma_latency > 0) ? it->ewma_latency : it->latency_ms;
             out[n].active = pool->bal_active[s];
             n++;
@@ -8520,8 +8720,10 @@ static void format_balance_tree_lines(const BalSlotSnap *snaps, int n, int highl
     for (int i = 0; i < n; i++) {
         const char *branch = (i + 1 < n) ? "├─" : "└─";
         const char *mark = (highlight_idx == i) ? "  ← 新补位" : "";
-        int w = snprintf(buf + pos, sz - pos, "\n              %s [%d] %s (%s, %dms, 活%d)%s",
-                         branch, i + 1, snaps[i].ip,
+        char port_str[16] = "";
+        if (snaps[i].port > 0) snprintf(port_str, sizeof(port_str), ":%d", snaps[i].port);
+        int w = snprintf(buf + pos, sz - pos, "\n              %s [%d] %s%s (%s, %dms, 活%d)%s",
+                         branch, i + 1, snaps[i].ip, port_str,
                          snaps[i].colo[0] ? snaps[i].colo : "UNK",
                          snaps[i].lat_ms > 0 ? snaps[i].lat_ms : 0,
                          snaps[i].active, mark);
@@ -8711,6 +8913,8 @@ static int carrier_set_current_candidate(CarrierRuntime *rt, size_t idx) {
     }
     if (idx < rt->candidates.len) {
         snprintf(rt->candidates.current_ip, sizeof(rt->candidates.current_ip), "%s", rt->candidates.items[idx].ip);
+        rt->candidates.current_port = result_eff_port(&rt->candidates.items[idx], rt->spec.prof.port);
+        rt->candidates.multi_port = (rt->spec.prof.port_count > 1) ? 1 : 0;
         rt->candidates.current_addr = rt->candidates.items[idx].addr;
         rt->candidates.current_addr_len = rt->candidates.items[idx].addr_len;
         rt->candidates.current_index = idx;
@@ -8740,9 +8944,10 @@ static void carrier_get_current_ip(CarrierRuntime *rt, char *out, size_t sz) {
     pthread_mutex_unlock(&rt->candidates.mu);
 }
 
-static int carrier_choose_ip_fast(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
+static int carrier_choose_ip_fast(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen, int *out_port) {
     if (!rt || !out || sz == 0) return 0;
     out[0] = '\0';
+    if (out_port) *out_port = 0;
     if (!atomic_load_explicit(&rt->candidates.cache_valid, memory_order_acquire)) return 0;
     pthread_mutex_lock(&rt->candidates.mu);
     if (rt->candidates.current_ip[0]) {
@@ -8754,6 +8959,7 @@ static int carrier_choose_ip_fast(CarrierRuntime *rt, char *out, size_t sz, stru
             *out_sa = rt->candidates.current_addr;
             *out_salen = rt->candidates.current_addr_len;
         }
+        if (out_port) *out_port = rt->candidates.current_port;
     }
     pthread_mutex_unlock(&rt->candidates.mu);
     return out[0] ? 1 : 0;
@@ -8775,7 +8981,7 @@ static void *switch_probe_worker(void *arg) {
     if (t->is_udp) {
         t->ok = quic_probe_ip(t->ip, t->port, t->delay_ms, &t->lat) ? 1 : 0;
     } else {
-        t->ok = carrier_health_check_ip_level(t->rt, t->ip, HC_FULL, &t->lat) ? 1 : 0;
+        t->ok = carrier_health_check_ip_port(t->rt, t->ip, t->port, HC_FULL, &t->lat) ? 1 : 0;
     }
     return nullptr;
 }
@@ -8834,6 +9040,7 @@ static int carrier_switch_next_ip(CarrierRuntime *rt) {
         return -1; /* P1-3: 已有其他线程正在执行切换，避免并发竞争（不是池子耗尽） */
     }
     char check_ips[64][MAX_IP_LEN];
+    int check_ports[64];
     size_t check_indices[64];
     int check_scores[64];
     size_t count = 0;
@@ -8860,6 +9067,7 @@ static int carrier_switch_next_ip(CarrierRuntime *rt) {
             Result *item = &rt->candidates.items[idx];
             if (item->consecutive_fail == 0 || (cur_ms - item->last_fail_ms) >= 30000) {
                 snprintf(check_ips[count], sizeof(check_ips[count]), "%s", item->ip);
+                check_ports[count] = result_eff_port(item, rt->spec.prof.port);
                 check_indices[count] = idx;
                 check_scores[count] = score_result(item);
                 count++;
@@ -8879,6 +9087,7 @@ static int carrier_switch_next_ip(CarrierRuntime *rt) {
                 Result *item = &rt->candidates.items[idx];
                 if ((cur_ms - item->last_fail_ms) >= 5000) {
                     snprintf(check_ips[count], sizeof(check_ips[count]), "%s", item->ip);
+                    check_ports[count] = result_eff_port(item, rt->spec.prof.port);
                     check_indices[count] = idx;
                     check_scores[count] = score_result(item);
                     count++;
@@ -8898,6 +9107,12 @@ static int carrier_switch_next_ip(CarrierRuntime *rt) {
     snprintf(cur_ip, sizeof(cur_ip), "%s", rt->candidates.current_ip);
     pthread_mutex_unlock(&rt->candidates.mu);
     sort_switch_candidates(cur_ip, check_ips, check_indices, check_scores, count);
+    pthread_mutex_lock(&rt->candidates.mu);
+    for (size_t ci = 0; ci < count; ci++) {
+        size_t cidx = check_indices[ci];
+        check_ports[ci] = (cidx < rt->candidates.len) ? result_eff_port(&rt->candidates.items[cidx], rt->spec.prof.port) : rt->spec.prof.port;
+    }
+    pthread_mutex_unlock(&rt->candidates.mu);
 
     /* 首波 2 路快探（降低等待长尾），后续每波 4 路并发探测，择最低延迟胜出 */
     for (size_t base = 0, step_w = 2; base < count && atomic_load(&g_running); base += step_w, step_w = 4) {
@@ -8907,7 +9122,7 @@ static int carrier_switch_next_ip(CarrierRuntime *rt) {
         for (size_t k = 0; k < wave; k++) {
             tasks[k] = (SwitchProbeTask){
                 .rt = rt, .ip = check_ips[base + k], .idx = check_indices[base + k],
-                .is_udp = 0, .port = 0, .delay_ms = 0, .ok = 0, .lat = 0
+                .is_udp = 0, .port = check_ports[base + k], .delay_ms = 0, .ok = 0, .lat = 0
             };
             if (k > 0 && create_small_thread(&tids[k], switch_probe_worker, &tasks[k]) != 0) {
                 tids[k] = 0;
@@ -8977,9 +9192,10 @@ static int carrier_switch_next_ip(CarrierRuntime *rt) {
     return 0;
 }
 
-static void carrier_get_current_udp_ip_sa(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
+static void carrier_get_current_udp_ip_sa(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen, int *out_port) {
     if (!rt || !out || sz == 0) return;
     out[0] = '\0';
+    if (out_port) *out_port = 0;
     pthread_mutex_lock(&rt->udp_candidates.mu);
     if (rt->udp_candidates.current_ip[0]) {
         snprintf(out, sz, "%s", rt->udp_candidates.current_ip);
@@ -8987,6 +9203,7 @@ static void carrier_get_current_udp_ip_sa(CarrierRuntime *rt, char *out, size_t 
             *out_sa = rt->udp_candidates.current_addr;
             *out_salen = rt->udp_candidates.current_addr_len;
         }
+        if (out_port) *out_port = rt->udp_candidates.current_port;
     }
     pthread_mutex_unlock(&rt->udp_candidates.mu);
 }
@@ -9056,9 +9273,10 @@ static size_t cfd_pick_diverse_slot_idx(const Result *items, size_t len, size_t 
     return chosen[lim];
 }
 
-static void carrier_choose_udp_ip_for_new_session(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
+static void carrier_choose_udp_ip_for_new_session(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen, int *out_port) {
     if (!rt || !out || sz == 0) return;
     out[0] = '\0';
+    if (out_port) *out_port = 0;
     pthread_mutex_lock(&rt->udp_candidates.mu);
     if (rt->udp_candidates.items && rt->udp_candidates.len > 0) {
         if (rt->udp_candidates.bal_count <= 0) {
@@ -9083,12 +9301,13 @@ static void carrier_choose_udp_ip_for_new_session(CarrierRuntime *rt, char *out,
                     *out_sa = rt->udp_candidates.items[idx].addr;
                     *out_salen = rt->udp_candidates.items[idx].addr_len;
                 }
+                if (out_port) *out_port = result_eff_port(&rt->udp_candidates.items[idx], rt->spec.prof.port);
             }
         }
     }
     pthread_mutex_unlock(&rt->udp_candidates.mu);
     if (!out[0]) {
-        carrier_get_current_udp_ip_sa(rt, out, sz, out_sa, out_salen);
+        carrier_get_current_udp_ip_sa(rt, out, sz, out_sa, out_salen, out_port);
     }
 }
 
@@ -9106,13 +9325,14 @@ static void carrier_adjust_udp_slot_active(CarrierRuntime *rt, const char *ip, i
     pthread_mutex_unlock(&rt->udp_candidates.mu);
 }
 
-static void carrier_get_current_udp_ip_slot_sa(CarrierRuntime *rt, int slot, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
+static void carrier_get_current_udp_ip_slot_sa(CarrierRuntime *rt, int slot, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen, int *out_port) {
     if (!rt || !out || sz == 0) return;
     if (slot <= 0 || !rt->spec.is_cfd) {
-        carrier_get_current_udp_ip_sa(rt, out, sz, out_sa, out_salen);
+        carrier_get_current_udp_ip_sa(rt, out, sz, out_sa, out_salen, out_port);
         return;
     }
     out[0] = '\0';
+    if (out_port) *out_port = 0;
     pthread_mutex_lock(&rt->udp_candidates.mu);
     if (rt->udp_candidates.items && rt->udp_candidates.len > 0) {
         size_t base = (rt->udp_candidates.current_index < rt->udp_candidates.len) ? rt->udp_candidates.current_index : 0;
@@ -9123,18 +9343,20 @@ static void carrier_get_current_udp_ip_slot_sa(CarrierRuntime *rt, int slot, cha
             *out_sa = r->addr;
             *out_salen = r->addr_len;
         }
+        if (out_port) *out_port = result_eff_port(r, rt->spec.prof.port);
     } else if (rt->udp_candidates.current_ip[0]) {
         snprintf(out, sz, "%s", rt->udp_candidates.current_ip);
         if (out_sa && out_salen) {
             *out_sa = rt->udp_candidates.current_addr;
             *out_salen = rt->udp_candidates.current_addr_len;
         }
+        if (out_port) *out_port = rt->udp_candidates.current_port;
     }
     pthread_mutex_unlock(&rt->udp_candidates.mu);
 }
 
 static void carrier_get_current_udp_ip(CarrierRuntime *rt, char *out, size_t sz) {
-    carrier_get_current_udp_ip_sa(rt, out, sz, nullptr, nullptr);
+    carrier_get_current_udp_ip_sa(rt, out, sz, nullptr, nullptr, nullptr);
 }
 
 static int carrier_set_current_udp_candidate(CarrierRuntime *rt, size_t idx) {
@@ -9143,6 +9365,8 @@ static int carrier_set_current_udp_candidate(CarrierRuntime *rt, size_t idx) {
     if (idx < rt->udp_candidates.len) {
         rt->udp_candidates.current_index = idx;
         snprintf(rt->udp_candidates.current_ip, sizeof(rt->udp_candidates.current_ip), "%s", rt->udp_candidates.items[idx].ip);
+        rt->udp_candidates.current_port = result_eff_port(&rt->udp_candidates.items[idx], rt->spec.prof.port);
+        rt->udp_candidates.multi_port = (rt->spec.prof.port_count > 1) ? 1 : 0;
         rt->udp_candidates.current_addr = rt->udp_candidates.items[idx].addr;
         rt->udp_candidates.current_addr_len = rt->udp_candidates.items[idx].addr_len;
         atomic_store_explicit(&rt->udp_candidates.fast_fail_count, 0, memory_order_relaxed);
@@ -9263,6 +9487,13 @@ CFNAT_NODISCARD static int carrier_switch_next_udp_ip(CarrierRuntime *rt) {
     snprintf(cur_ip, sizeof(cur_ip), "%s", rt->udp_candidates.current_ip);
     pthread_mutex_unlock(&rt->udp_candidates.mu);
     sort_switch_candidates(cur_ip, check_ips, check_indices, check_scores, count);
+    int check_ports[64];
+    pthread_mutex_lock(&rt->udp_candidates.mu);
+    for (size_t ci = 0; ci < count; ci++) {
+        size_t cidx = check_indices[ci];
+        check_ports[ci] = (cidx < rt->udp_candidates.len) ? result_eff_port(&rt->udp_candidates.items[cidx], target_port) : target_port;
+    }
+    pthread_mutex_unlock(&rt->udp_candidates.mu);
 
     /* 首波 2 路快探，后续每波 4 路并发 QUIC 探测，择最低延迟胜出 */
     for (size_t base = 0, step_w = 2; base < count && atomic_load(&g_running); base += step_w, step_w = 4) {
@@ -9272,7 +9503,7 @@ CFNAT_NODISCARD static int carrier_switch_next_udp_ip(CarrierRuntime *rt) {
         for (size_t k = 0; k < wave; k++) {
             tasks[k] = (SwitchProbeTask){
                 .rt = rt, .ip = check_ips[base + k], .idx = check_indices[base + k],
-                .is_udp = 1, .port = target_port, .delay_ms = delay_ms, .ok = 0, .lat = 0
+                .is_udp = 1, .port = check_ports[base + k], .delay_ms = delay_ms, .ok = 0, .lat = 0
             };
             if (k > 0 && create_small_thread(&tids[k], switch_probe_worker, &tasks[k]) != 0) {
                 tids[k] = 0;
@@ -9431,9 +9662,10 @@ static void carrier_release_tcp_ip_slot(CarrierRuntime *rt, const char *ip) {
     pthread_mutex_unlock(&rt->candidates.mu);
 }
 
-CFNAT_NODISCARD static int carrier_choose_ip_for_connection(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
+CFNAT_NODISCARD static int carrier_choose_ip_for_connection(CarrierRuntime *rt, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen, int *out_port) {
     if (!rt || !out || sz == 0) return 0;
     out[0] = '\0';
+    if (out_port) *out_port = 0;
     if (rt->spec.prof.balance >= 2) {
         pthread_mutex_lock(&rt->candidates.mu);
         if (rt->candidates.items && rt->candidates.len > 0) {
@@ -9460,13 +9692,14 @@ CFNAT_NODISCARD static int carrier_choose_ip_for_connection(CarrierRuntime *rt, 
                         *out_sa = rt->candidates.items[idx].addr;
                         *out_salen = rt->candidates.items[idx].addr_len;
                     }
+                    if (out_port) *out_port = result_eff_port(&rt->candidates.items[idx], rt->spec.prof.port);
                 }
             }
         }
         pthread_mutex_unlock(&rt->candidates.mu);
         if (out[0]) return 1;
     }
-    if (carrier_choose_ip_fast(rt, out, sz, out_sa, out_salen)) return 1;
+    if (carrier_choose_ip_fast(rt, out, sz, out_sa, out_salen, out_port)) return 1;
 
     /* 缓存未命中或处于重选阶段，快速提取当前首选候选，禁止在 accept 循环中做阻塞式网络健康检查 */
     pthread_mutex_lock(&rt->candidates.mu);
@@ -9476,23 +9709,26 @@ CFNAT_NODISCARD static int carrier_choose_ip_for_connection(CarrierRuntime *rt, 
             *out_sa = rt->candidates.current_addr;
             *out_salen = rt->candidates.current_addr_len;
         }
+        if (out_port) *out_port = rt->candidates.current_port;
     } else if (rt->candidates.len > 0) {
         snprintf(out, sz, "%s", rt->candidates.items[0].ip);
         if (out_sa && out_salen) {
             *out_sa = rt->candidates.items[0].addr;
             *out_salen = rt->candidates.items[0].addr_len;
         }
+        if (out_port) *out_port = result_eff_port(&rt->candidates.items[0], rt->spec.prof.port);
     }
     pthread_mutex_unlock(&rt->candidates.mu);
     return out[0] ? 1 : 0;
 }
 
-CFNAT_NODISCARD static int carrier_choose_ip_for_connection_slot(CarrierRuntime *rt, int slot, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen) {
+CFNAT_NODISCARD static int carrier_choose_ip_for_connection_slot(CarrierRuntime *rt, int slot, char *out, size_t sz, struct sockaddr_storage *out_sa, socklen_t *out_salen, int *out_port) {
     if (!rt || !out || sz == 0) return 0;
     if (slot <= 0 || !rt->spec.is_cfd) {
-        return carrier_choose_ip_for_connection(rt, out, sz, out_sa, out_salen);
+        return carrier_choose_ip_for_connection(rt, out, sz, out_sa, out_salen, out_port);
     }
     out[0] = '\0';
+    if (out_port) *out_port = 0;
     pthread_mutex_lock(&rt->candidates.mu);
     if (rt->candidates.items && rt->candidates.len > 0) {
         size_t base = (rt->candidates.current_index < rt->candidates.len) ? rt->candidates.current_index : 0;
@@ -9503,10 +9739,11 @@ CFNAT_NODISCARD static int carrier_choose_ip_for_connection_slot(CarrierRuntime 
             *out_sa = r->addr;
             *out_salen = r->addr_len;
         }
+        if (out_port) *out_port = result_eff_port(r, rt->spec.prof.port);
     }
     pthread_mutex_unlock(&rt->candidates.mu);
     if (out[0]) return 1;
-    return carrier_choose_ip_for_connection(rt, out, sz, out_sa, out_salen);
+    return carrier_choose_ip_for_connection(rt, out, sz, out_sa, out_salen, out_port);
 }
 
 /* 双轨协同自愈与补充扫描引擎：
@@ -9528,6 +9765,10 @@ static int carrier_rescan_dual_pools(CarrierRuntime *rt) {
     if (rt->spec.prof.enabled) {
         scan_cfg.ips_type = rt->spec.prof.ips_type;
         if (rt->spec.prof.port > 0) scan_cfg.port = rt->spec.prof.port;
+        if (rt->spec.prof.port_count > 0) {
+            memcpy(scan_cfg.ports, rt->spec.prof.ports, sizeof(scan_cfg.ports));
+            scan_cfg.port_count = rt->spec.prof.port_count;
+        }
         if (rt->spec.prof.http_port > 0) scan_cfg.http_port = rt->spec.prof.http_port;
         if (rt->spec.prof.delay_ms > 0) scan_cfg.delay_ms = rt->spec.prof.delay_ms;
         if (rt->spec.prof.task > 0) scan_cfg.task = rt->spec.prof.task;
@@ -10096,11 +10337,13 @@ static void *carrier_health_thread(void *arg) {
 
         if (rt->spec.prof.balance >= 2) {
             char slot_ips[MAX_BALANCE_SLOTS][MAX_IP_LEN];
+            int slot_ports[MAX_BALANCE_SLOTS] = {0};
             int slot_n = 0;
             pthread_mutex_lock(&rt->candidates.mu);
             for (int s = 0; s < rt->candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
                 size_t bidx = rt->candidates.bal_slots[s];
                 if (bidx < rt->candidates.len) {
+                    slot_ports[slot_n] = result_eff_port(&rt->candidates.items[bidx], rt->spec.prof.port);
                     snprintf(slot_ips[slot_n++], MAX_IP_LEN, "%s", rt->candidates.items[bidx].ip);
                 }
             }
@@ -10112,7 +10355,7 @@ static void *carrier_health_thread(void *arg) {
             int fail_cnt = 0;
             for (int s = 0; s < slot_n && atomic_load(&g_running); s++) {
                 int slat = 0;
-                if (carrier_health_check_ip_level(rt, slot_ips[s], level, &slat)) {
+                if (carrier_health_check_ip_port(rt, slot_ips[s], slot_ports[s], level, &slat)) {
                     any_slot_ok = 1;
                     pthread_mutex_lock(&rt->candidates.mu);
                     for (size_t i = 0; i < rt->candidates.len; i++) {
@@ -10276,8 +10519,9 @@ static void *carrier_udp_health_thread(void *arg) {
         }
 
         char ip[MAX_IP_LEN] = {0};
-        carrier_get_current_udp_ip(rt, ip, sizeof(ip));
-        int target_port = (rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port;
+        int cur_udp_port = 0;
+        carrier_get_current_udp_ip_sa(rt, ip, sizeof(ip), nullptr, nullptr, &cur_udp_port);
+        int target_port = (cur_udp_port > 0) ? cur_udp_port : ((rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port);
         if (target_port <= 0) target_port = 443;
         int delay_ms = udp_probe_timeout_ms((rt->spec.prof.delay_ms > 0) ? rt->spec.prof.delay_ms : g_cfg.delay_ms);
 
@@ -10315,7 +10559,8 @@ static void *carrier_udp_health_thread(void *arg) {
             size_t tries = tcp_len < 2 ? tcp_len : 2;
             for (size_t t = 0; t < tries && atomic_load(&g_running); t++) {
                 int lat = 0;
-                if (quic_probe_ip(tcp_copy[t].ip, target_port, delay_ms, &lat)) {
+                int t_port = result_eff_port(&tcp_copy[t], target_port);
+                if (quic_probe_ip(tcp_copy[t].ip, t_port, delay_ms, &lat)) {
                     probe_ok = 1;
                     probe_lat = lat;
                     probe_idx = t;
@@ -10400,11 +10645,13 @@ static void *carrier_udp_health_thread(void *arg) {
                          (last_u2 > 0 && (now_u - last_u2) < 30000LL);
         if (rt->spec.prof.balance >= 2) {
             char slot_ips[MAX_BALANCE_SLOTS][MAX_IP_LEN];
+            int slot_ports[MAX_BALANCE_SLOTS] = {0};
             int slot_n = 0;
             pthread_mutex_lock(&rt->udp_candidates.mu);
             for (int s = 0; s < rt->udp_candidates.bal_count && s < MAX_BALANCE_SLOTS; s++) {
                 size_t bidx = rt->udp_candidates.bal_slots[s];
                 if (bidx < rt->udp_candidates.len) {
+                    slot_ports[slot_n] = result_eff_port(&rt->udp_candidates.items[bidx], target_port);
                     snprintf(slot_ips[slot_n++], MAX_IP_LEN, "%s", rt->udp_candidates.items[bidx].ip);
                 }
             }
@@ -10423,7 +10670,8 @@ static void *carrier_udp_health_thread(void *arg) {
                 for (int p = 0; p < probe_n && atomic_load(&g_running); p++) {
                     if (p > 0 && sleep_interruptible_ms(40) != 0) break;
                     int plat = 0;
-                    if (quic_probe_ip(slot_ips[s], target_port, delay_ms, &plat)) {
+                    int sp = slot_ports[s] > 0 ? slot_ports[s] : target_port;
+                    if (quic_probe_ip(slot_ips[s], sp, delay_ms, &plat)) {
                         s_ok++;
                         s_lat_sum += plat;
                     }
@@ -10714,7 +10962,8 @@ static void *carrier_accept_thread(void *arg) {
         char ip[MAX_IP_LEN];
         struct sockaddr_storage ip_sa = {0};
         socklen_t ip_salen = 0;
-        if (!carrier_choose_ip_for_connection_slot(rt, listen_slot, ip, sizeof(ip), &ip_sa, &ip_salen)) {
+        int ip_port = 0;
+        if (!carrier_choose_ip_for_connection_slot(rt, listen_slot, ip, sizeof(ip), &ip_sa, &ip_salen, &ip_port)) {
             close(cfd);
             continue;
         }
@@ -10735,7 +10984,7 @@ static void *carrier_accept_thread(void *arg) {
         snprintf(cc->ip, sizeof(cc->ip), "%s", ip);
         cc->ip_addr = ip_sa;
         cc->ip_addr_len = ip_salen;
-        cc->tls_port = (rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port;
+        cc->tls_port = (ip_port > 0) ? ip_port : ((rt->spec.prof.port > 0) ? rt->spec.prof.port : g_cfg.port);
         cc->http_port = (rt->spec.prof.http_port > 0) ? rt->spec.prof.http_port : g_cfg.http_port;
         cc->num = (rt->spec.prof.num > 0) ? rt->spec.prof.num : g_cfg.num;
         cc->delay_ms = (rt->spec.prof.delay_ms > 0) ? rt->spec.prof.delay_ms : g_cfg.delay_ms;
@@ -11511,6 +11760,7 @@ static void *carrier_udp_thread(void *arg) {
     rt->udp_dirty = 1;
     int64_t last_prune_ms = now_ms();
     char slot_target_ip[4][MAX_IP_LEN] = {{0}};
+    int slot_target_port[4] = {0};
     struct sockaddr_storage slot_target_sa[4] = {{0}};
     socklen_t slot_target_salen[4] = {0};
     unsigned long long slot_udp_epoch[4] = {
@@ -11692,12 +11942,16 @@ static void *carrier_udp_thread(void *arg) {
                 }
             }
             char *cur_target_ip = slot_target_ip[udp_slot];
+            int cur_target_port = (slot_target_port[udp_slot] > 0) ? slot_target_port[udp_slot] : target_port;
             struct sockaddr_storage *p_target_sa = &slot_target_sa[udp_slot];
             socklen_t *p_target_salen = &slot_target_salen[udp_slot];
             cf_a64_store(&rt->last_udp_active_ms, cur_ms);
             unsigned long long cur_epoch = cf_a64_load_acq(&rt->udp_candidates.epoch);
             if (cur_epoch != slot_udp_epoch[udp_slot] || !cur_target_ip[0]) {
-                carrier_get_current_udp_ip_slot_sa(rt, udp_slot, cur_target_ip, MAX_IP_LEN, p_target_sa, p_target_salen);
+                int sp = 0;
+                carrier_get_current_udp_ip_slot_sa(rt, udp_slot, cur_target_ip, MAX_IP_LEN, p_target_sa, p_target_salen, &sp);
+                slot_target_port[udp_slot] = (sp > 0) ? sp : target_port;
+                cur_target_port = slot_target_port[udp_slot];
                 slot_udp_epoch[udp_slot] = cur_epoch;
             }
 
@@ -11727,19 +11981,20 @@ static void *carrier_udp_thread(void *arg) {
                     UdpSession *sess = rt->last_udp_sess;
                     int topk_pin = (rt->spec.prof.balance >= 2 && udp_slot == 0);
                     if (!sess || !sockaddr_equal(&sess->client_addr, c_ss) || cfnat_socket_invalid(sess->upstream_fd) ||
-                        (!topk_pin && strcmp(sess->target_ip, cur_target_ip) != 0)) {
+                        (!topk_pin && (strcmp(sess->target_ip, cur_target_ip) != 0 || sess->target_port != cur_target_port))) {
                         if (topk_pin) {
                             char pick_ip[MAX_IP_LEN] = {0};
                             struct sockaddr_storage pick_sa = {0};
                             socklen_t pick_salen = 0;
-                            carrier_choose_udp_ip_for_new_session(rt, pick_ip, sizeof(pick_ip), &pick_sa, &pick_salen);
+                            int pick_port = 0;
+                            carrier_choose_udp_ip_for_new_session(rt, pick_ip, sizeof(pick_ip), &pick_sa, &pick_salen, &pick_port);
                             if (pick_ip[0]) {
-                                sess = find_or_create_udp_session_sa(rt, c_ss, c_len, pick_ip, &pick_sa, pick_salen, target_port, (uint8_t)batch_bufs[m][0]);
+                                sess = find_or_create_udp_session_sa(rt, c_ss, c_len, pick_ip, &pick_sa, pick_salen, pick_port > 0 ? pick_port : target_port, (uint8_t)batch_bufs[m][0]);
                             } else {
                                 sess = nullptr;
                             }
                         } else if (cur_target_ip[0]) {
-                            sess = find_or_create_udp_session_sa(rt, c_ss, c_len, cur_target_ip, p_target_sa, *p_target_salen, target_port, (uint8_t)batch_bufs[m][0]);
+                            sess = find_or_create_udp_session_sa(rt, c_ss, c_len, cur_target_ip, p_target_sa, *p_target_salen, cur_target_port, (uint8_t)batch_bufs[m][0]);
                         } else {
                             sess = nullptr;
                         }
@@ -11803,19 +12058,20 @@ static void *carrier_udp_thread(void *arg) {
                 UdpSession *sess = rt->last_udp_sess;
                 int topk_pin = (rt->spec.prof.balance >= 2 && udp_slot == 0);
                 if (!sess || !sockaddr_equal(&sess->client_addr, &client_ss) || cfnat_socket_invalid(sess->upstream_fd) ||
-                    (!topk_pin && strcmp(sess->target_ip, cur_target_ip) != 0)) {
+                    (!topk_pin && (strcmp(sess->target_ip, cur_target_ip) != 0 || sess->target_port != cur_target_port))) {
                     if (topk_pin) {
                         char pick_ip[MAX_IP_LEN] = {0};
                         struct sockaddr_storage pick_sa = {0};
                         socklen_t pick_salen = 0;
-                        carrier_choose_udp_ip_for_new_session(rt, pick_ip, sizeof(pick_ip), &pick_sa, &pick_salen);
+                        int pick_port = 0;
+                        carrier_choose_udp_ip_for_new_session(rt, pick_ip, sizeof(pick_ip), &pick_sa, &pick_salen, &pick_port);
                         if (pick_ip[0]) {
-                            sess = find_or_create_udp_session_sa(rt, &client_ss, (socklen_t)client_len, pick_ip, &pick_sa, pick_salen, target_port, (uint8_t)buf[0]);
+                            sess = find_or_create_udp_session_sa(rt, &client_ss, (socklen_t)client_len, pick_ip, &pick_sa, pick_salen, pick_port > 0 ? pick_port : target_port, (uint8_t)buf[0]);
                         } else {
                             sess = nullptr;
                         }
                     } else if (cur_target_ip[0]) {
-                        sess = find_or_create_udp_session_sa(rt, &client_ss, (socklen_t)client_len, cur_target_ip, p_target_sa, *p_target_salen, target_port, (uint8_t)buf[0]);
+                        sess = find_or_create_udp_session_sa(rt, &client_ss, (socklen_t)client_len, cur_target_ip, p_target_sa, *p_target_salen, cur_target_port, (uint8_t)buf[0]);
                     } else {
                         sess = nullptr;
                     }
@@ -12550,6 +12806,10 @@ int main(int argc, char **argv) {
             scan_cfg.cfd_mode = rt->spec.is_cfd ? 1 : 0;
             scan_cfg.ips_type = rt->spec.prof.ips_type;
             scan_cfg.port = rt->spec.prof.port;
+            if (rt->spec.prof.port_count > 0) {
+                memcpy(scan_cfg.ports, rt->spec.prof.ports, sizeof(scan_cfg.ports));
+                scan_cfg.port_count = rt->spec.prof.port_count;
+            }
             scan_cfg.http_port = rt->spec.prof.http_port;
             scan_cfg.delay_ms = rt->spec.prof.delay_ms;
             scan_cfg.task = rt->spec.prof.task;
@@ -12697,39 +12957,41 @@ int main(int argc, char **argv) {
             int udp_lat = (rt->udp_candidates.items && rt->udp_candidates.current_index < rt->udp_candidates.len) ?
                           rt->udp_candidates.items[rt->udp_candidates.current_index].latency_ms : 0;
 
+            char tls_pbuf[128];
+            format_port_list(rt->spec.prof.ports, rt->spec.prof.port_count, rt->spec.prof.port, tls_pbuf, sizeof(tls_pbuf));
             if (!use_h3) {
-                log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%d，非TLS目标端口：%d\n"
+                log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%s，非TLS目标端口：%d\n"
                         "  └─ [TCP/H2] 最优 IP: %s (延迟 %d ms, 候选 %zu 个) | [UDP/H3] 已禁用",
                         carrier_display_name(rt->spec.mode), rt->spec.addr, proto_desc,
-                        rt->spec.prof.port, rt->spec.prof.http_port,
+                        tls_pbuf, rt->spec.prof.http_port,
                         rt->candidates.current_ip, tcp_lat, rt->candidates.len);
             } else if (!use_h2) {
                 if (rt->udp_candidates.len > 0 && rt->udp_candidates.current_ip[0]) {
-                    log_msg("[%s] 正在监听 %s (%s)，目标端口：%d\n"
+                    log_msg("[%s] 正在监听 %s (%s)，目标端口：%s\n"
                             "  └─ [UDP/H3] 最优 IP: %s (延迟 %d ms, 候选 %zu 个) | [TCP/H2] 已禁用",
                             carrier_display_name(rt->spec.mode), rt->spec.addr, proto_desc,
-                            rt->spec.prof.port,
+                            tls_pbuf,
                             rt->udp_candidates.current_ip, udp_lat, rt->udp_candidates.len);
                 } else {
-                    log_msg("[%s] 正在监听 %s (%s)，目标端口：%d\n"
+                    log_msg("[%s] 正在监听 %s (%s)，目标端口：%s\n"
                             "  └─ [UDP/H3] 无可用节点 (0 个候选，等待空池退避自愈) | [TCP/H2] 已禁用",
                             carrier_display_name(rt->spec.mode), rt->spec.addr, proto_desc,
-                            rt->spec.prof.port);
+                            tls_pbuf);
                 }
             } else if (rt->udp_candidates.len > 0 && rt->udp_candidates.current_ip[0]) {
-                log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%d，非TLS目标端口：%d\n"
+                log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%s，非TLS目标端口：%d\n"
                         "  ├─ [TCP/H2] 最优 IP: %s (延迟 %d ms, 候选 %zu 个)\n"
                         "  └─ [UDP/H3] 最优 IP: %s (延迟 %d ms, 候选 %zu 个)",
                         carrier_display_name(rt->spec.mode), rt->spec.addr, proto_desc,
-                        rt->spec.prof.port, rt->spec.prof.http_port,
+                        tls_pbuf, rt->spec.prof.http_port,
                         rt->candidates.current_ip, tcp_lat, rt->candidates.len,
                         rt->udp_candidates.current_ip, udp_lat, rt->udp_candidates.len);
             } else {
-                log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%d，非TLS目标端口：%d\n"
+                log_msg("[%s] 正在监听 %s (%s)，TLS目标端口：%s，非TLS目标端口：%d\n"
                         "  ├─ [TCP/H2] 最优 IP: %s (延迟 %d ms, 候选 %zu 个)\n"
                         "  └─ [UDP/H3] 无可用节点 (0 个候选)",
                         carrier_display_name(rt->spec.mode), rt->spec.addr, proto_desc,
-                        rt->spec.prof.port, rt->spec.prof.http_port,
+                        tls_pbuf, rt->spec.prof.http_port,
                         rt->candidates.current_ip, tcp_lat, rt->candidates.len);
             }
 
