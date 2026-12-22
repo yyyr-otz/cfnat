@@ -319,7 +319,7 @@ CFNAT_NODISCARD static int cfnat_poll_single(socket_t fd, int poll_type, int tim
 #define H3_BH_STREAK_WINDOW_MS 20000L  /* 两次黑洞/窒息之间在此窗口内才算「连续」 */
 #define H3_BH_STREAK_LIMIT 3           /* 连续 3 次换到不同 IP 仍黑洞 → 判定线路级限速 */
 #define H3_DEGRADED_HOLD_MS 180000L    /* 降级保持时长（限速窗口通常几十秒到几分钟） */
-#define H3_RECOVER_DOWN_BYTES 65536ULL /* 任一会话累计下行 >= 64KB 视为线路已恢复 */
+#define H3_RECOVER_DOWN_BYTES 262144ULL /* 任一会话单 5s 窗口新增下行 >= 256KB 视为线路已恢复 */
 #define H3_DEGRADED_BH_MS 20000L       /* 降级保持期间的黑洞阈值放宽到 20s，只保留兜底回收 */
 static const char *DEFAULT_BAIDU_DOMAIN = "cloudnproxy.baidu.com";
 CFNAT_CONSTEXPR int DEFAULT_BAIDU_PORT = 443;
@@ -11160,7 +11160,7 @@ static socket_t listen_tcp(const char *addr) {
 #define UDP_SESSION_TIMEOUT_MS 60000L
 #define UDP_STALL_WINDOW_MS 5000L
 #define UDP_STALL_MIN_UP_BYTES 2560ULL
-#define UDP_STALL_MAX_DOWN_BYTES 8192ULL
+#define UDP_STALL_MAX_DOWN_BYTES 4096ULL
 #define UDP_STALL_CLEAR_DOWN_BYTES 32768ULL
 #define UDP_STALL_MAX_STRIKES 2
 #define UDP_STALL_UPLOAD_EXEMPT_UP_BYTES 65536ULL /* 5s 窗口上行 >= 64KB（远超 QUIC PTO 重传极限）且下行有 ACK 回包 → 健康大上传豁免 */
@@ -11538,7 +11538,7 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
                            (s->bytes_down > 0 && cur_ms - s->last_down_ms >= 4000 && (s->bytes_up - s->bytes_up_at_down) >= 1200);
         /* 2. 窒息低速检测 (Stall Detection)：应对“延迟极低但下载卡死/被 QoS 令牌桶极低速限流”场景
          * 每 >=5s (配合 3s 巡检实际每 ~6s) 滑动快照：
-         * - 窗口内上行 >= 2.5KB (覆盖 QUIC PTO 退避期重传) 且下行 < 8KB 且上行 >= 2×下行 (收发倒挂)，记 1 次窒息告警；
+         * - 窗口内上行 >= 2.5KB (覆盖 QUIC PTO 退避期重传) 且下行 < 4KB 且上行 >= 2×下行 (收发倒挂)，记 1 次窒息告警；
          * - 仅当下行真正恢复 (>= 32KB/窗口) 或完全静默 (上行=0) 时才清零计数，灰区 (退避小包/微量漏水) 保留计数防误重置；
          * - 累计 2 次窒息告警即判定窒息低速剔除，直接触发顺位切换 (适配 Xray XMUX 单长连接复用)。 */
         int is_stalled = 0;
