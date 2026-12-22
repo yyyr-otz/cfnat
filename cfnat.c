@@ -1,5 +1,5 @@
 #ifndef CFNAT_VERSION
-#define CFNAT_VERSION "0.3.1"
+#define CFNAT_VERSION "0.3.2"
 #endif
 
 /* =========================================================================
@@ -1004,6 +1004,7 @@ struct CarrierRuntime {
     atomic_int qos_switch_used;        /* 本窗口内是否已执行过顺位切换（防连续切换抖动） */
     /* 线路级限速降级保持：换 IP 已证明无效时，停止「杀会话 + 换 IP」的重连风暴 */
     cf_a64_t h3_degraded_until_ms; /* 降级保持到期时间，0 = 未降级 */
+    cf_a64_t h3_degraded_since_ms; /* 进入降级保持的时间戳（用于确保仅凭进入后的新窗口解除保持） */
     cf_a64_t h3_last_bh_ms;        /* 上一次黑洞/窒息剔除的时间戳 */
     atomic_int h3_bh_streak;           /* 连续「换到不同 IP 仍黑洞」的次数 */
     char h3_last_bh_ip[MAX_IP_LEN];    /* 上一次黑洞命中的目标 IP（仅 prune 线程读写） */
@@ -10237,13 +10238,17 @@ static void *carrier_maintenance_thread(void *arg) {
 }
 
 /* H2 全连接综合窗口判定（同 IP 所有活跃连接汇总）：
- * 返回 2 = 黑洞（6s 内上行 >= 2KB 且总下行 == 0）；
- * 返回 1 = 窒息低速（6s 内上行 >= 4KB、总下行 < 16KB 且上行 >= 2×下行，连续 2 次）；
- * 返回 0 = 正常或观察中（仅下行 >= 32KB 或无上行静默时清零窒息计数，防抖动误清零）。 */
+ * 返回 2 = 黑洞（6s 内上行 >= 1.5KB 且总下行 == 0）；
+ * 返回 1 = 窒息低速（6s 内上行 >= 4KB、总下行 < 16KB 且上行 >= 2×下行，连续 2 次；健康大流量上传 d_up >= 64KB 且有下行回包时豁免）；
+ * 返回 0 = 正常或观察中（仅下行 >= 32KB、健康大上传或无上行静默时清零窒息计数，防抖动误清零）。 */
 static int h2_eval_aggregate_window(uint64_t d_up, uint64_t d_down, int *stall_streak) {
     if (d_up >= 1500ULL && d_down == 0ULL) {
         if (stall_streak) *stall_streak = 0;
         return 2;
+    }
+    if (d_up >= 65536ULL && d_down > 0ULL) {
+        if (stall_streak) *stall_streak = 0;
+        return 0;
     }
     if (d_up >= 4096ULL && d_down < 16384ULL && d_up >= d_down * 2ULL) {
         if (stall_streak && ++(*stall_streak) >= 2) {
@@ -11158,6 +11163,8 @@ static socket_t listen_tcp(const char *addr) {
 #define UDP_STALL_MAX_DOWN_BYTES 8192ULL
 #define UDP_STALL_CLEAR_DOWN_BYTES 32768ULL
 #define UDP_STALL_MAX_STRIKES 2
+#define UDP_STALL_UPLOAD_EXEMPT_UP_BYTES 65536ULL /* 5s 窗口上行 >= 64KB（远超 QUIC PTO 重传极限）且下行有 ACK 回包 → 健康大上传豁免 */
+#define UDP_STALL_UPLOAD_EXEMPT_DOWN_PKTS 2ULL    /* 窗口内至少收到 2 个下行包，确认 ACK 通道活跃而非黑洞 */
 
 /* ── 下行猝死检测（QoS 定向限速下行大流量）────────────────────────────────
  * 背景：QUIC VN 探针是「1200B 上行 + 27B 回包」，令牌桶对孤立小包几乎不设限，
@@ -11193,10 +11200,12 @@ struct UdpSession {
     int64_t last_down_ms;
     uint64_t bytes_up;
     uint64_t bytes_down;
+    uint64_t pkts_down;
     uint64_t bytes_up_at_down;
     int64_t stall_snap_ms;
     uint64_t stall_snap_up;
     uint64_t stall_snap_down;
+    uint64_t stall_snap_pkts_down;
     int stall_count;
     /* 下行猝死：历史峰值 + 第一段降级时刻（用于 8s 后二次确认） */
     uint64_t down_peak;
@@ -11414,6 +11423,7 @@ static UdpSession *find_or_create_udp_session_sa(CarrierRuntime *rt, const struc
             s->stall_snap_ms = migrate_ms;
             s->stall_snap_up = s->bytes_up;
             s->stall_snap_down = s->bytes_down;
+            s->stall_snap_pkts_down = s->pkts_down;
             s->stall_count = 0;
             rt->udp_dirty = 1;
         }
@@ -11475,8 +11485,10 @@ static UdpSession *find_or_create_udp_session_sa(CarrierRuntime *rt, const struc
     new_sess->last_active_ms = new_sess->created_ms;
     new_sess->last_down_ms = new_sess->created_ms;
     new_sess->stall_snap_ms = new_sess->created_ms;
+    new_sess->pkts_down = 0;
     new_sess->stall_snap_up = 0;
     new_sess->stall_snap_down = 0;
+    new_sess->stall_snap_pkts_down = 0;
     new_sess->stall_count = 0;
     new_sess->down_peak = 0;
     new_sess->down_peak_ms = new_sess->created_ms;
@@ -11532,10 +11544,17 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
         int is_stalled = 0;
         int collapse_first_stage = 0;   /* 下行猝死第一段：只降级 IP / 影响新会话，不杀现有会话 */
         int window_down_ok = 0;         /* 本 5s 窗口内下行是否达到「线路已恢复」门槛 */
+        int64_t prev_snap_ms = s->stall_snap_ms;
         if (!is_blackhole && cur_ms - s->stall_snap_ms >= UDP_STALL_WINDOW_MS) {
             long win_s = (cur_ms - s->stall_snap_ms) / 1000;
             uint64_t d_up = (s->bytes_up >= s->stall_snap_up) ? (s->bytes_up - s->stall_snap_up) : 0;
             uint64_t d_down = (s->bytes_down >= s->stall_snap_down) ? (s->bytes_down - s->stall_snap_down) : 0;
+            uint64_t d_pkts_down = (s->pkts_down >= s->stall_snap_pkts_down) ? (s->pkts_down - s->stall_snap_pkts_down) : 0;
+            /* 健康大流量上传判定：5s 内上行 >= 64KB（远超 QUIC PTO 重传量）且有持续下行 ACK 包回流，
+             * 说明对端正常接收并持续确认，绝非 QoS 卡死或黑洞，豁免窒息低速与下行猝死误杀。 */
+            int is_healthy_upload = (d_up >= UDP_STALL_UPLOAD_EXEMPT_UP_BYTES &&
+                                     d_down > 0 &&
+                                     d_pkts_down >= UDP_STALL_UPLOAD_EXEMPT_DOWN_PKTS);
 
             /* 3. 下行猝死检测：以会话自身历史峰值为基准，与上行字节无关。
              * 这是唯一能抓住「探针 80ms、实际下载 0」的判据——探针只有 1200B 上行 + 27B 回包，
@@ -11548,7 +11567,7 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
              * 只用 d_up > 0 太松——下载刚结束/暂停时客户端每隔几秒一个几十字节的保活包，
              * 配合 20s 的峰值时效会把一条刚下完 68MB 的健康会话误判猝死并剔除。
              * PTO 探测包单包 1200B，真卡死时 5s 窗口内一般仍有 1~3 个，>= 512B 是安全分界。 */
-            if (d_up >= UDP_STALL_MIN_UP_FOR_COLLAPSE && s->down_peak >= UDP_STALL_PEAK_MIN &&
+            if (!is_healthy_upload && d_up >= UDP_STALL_MIN_UP_FOR_COLLAPSE && s->down_peak >= UDP_STALL_PEAK_MIN &&
                 (cur_ms - s->down_peak_ms) <= UDP_STALL_PEAK_AGE_MS) {
                 uint64_t thr = s->down_peak / UDP_STALL_PEAK_RATIO;
                 if (thr < UDP_STALL_PEAK_FLOOR) thr = UDP_STALL_PEAK_FLOOR;
@@ -11563,8 +11582,8 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
                     }
                 }
             }
-            if (d_down >= UDP_STALL_CLEAR_DOWN_BYTES) {
-                s->down_collapsed = 0;      /* 下行恢复（含用户重新开始下载）→ 撤销降级标记 */
+            if (d_down >= UDP_STALL_CLEAR_DOWN_BYTES || is_healthy_upload) {
+                s->down_collapsed = 0;      /* 下行恢复或转入健康大上传 → 撤销降级标记 */
                 s->down_collapse_ms = 0;
             }
             if (d_down >= H3_RECOVER_DOWN_BYTES) {
@@ -11572,8 +11591,10 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
                 if (!rt->spec.is_cfd) hotpool_record_success(rt->spec.prof.ips_type, 1, s->target_ip, 0, 1);
             }
 
-            /* 2. 上行型窒息检测：覆盖握手黑洞与上行重传型卡死 */
-            if (!rt->spec.is_cfd && d_up >= UDP_STALL_MIN_UP_BYTES && d_down < UDP_STALL_MAX_DOWN_BYTES && d_up >= d_down * 2) {
+            /* 2. 上行型窒息检测：覆盖握手黑洞与上行重传型卡死（健康大流量上传豁免并清零计数） */
+            if (is_healthy_upload) {
+                s->stall_count = 0;
+            } else if (!rt->spec.is_cfd && d_up >= UDP_STALL_MIN_UP_BYTES && d_down < UDP_STALL_MAX_DOWN_BYTES && d_up >= d_down * 2) {
                 s->stall_count++;
                 if (s->stall_count >= UDP_STALL_MAX_STRIKES) {
                     is_stalled = 1;
@@ -11606,20 +11627,25 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
             s->stall_snap_ms = cur_ms;
             s->stall_snap_up = s->bytes_up;
             s->stall_snap_down = s->bytes_down;
+            s->stall_snap_pkts_down = s->pkts_down;
         }
 
         /* ── 线路恢复检测 ──────────────────────────────────────────────
-         * 只用「本 5s 窗口内新增下行」判断，绝不能用会话累计值：
-         * 一条跑了很久的会话累计下行可能已经几十 MB，用累计值会导致刚进入降级就被立刻解除
-         * （旧实现就是这样，日志里出现「进入保持」和「解除保持」在同一秒）。
+         * 只用「进入降级保持之后的完整新 5s 窗口内新增下行」判断（prev_snap_ms >= degraded_since）：
+         * 避免同一次 prune 循环里，前一条会话刚触发进入降级保持，紧接着后一条老会话凭进入前
+         * 的旧 5s 窗口下行把刚进入的保持在同一毫秒内误解除。
          * 探针小包在限速期间本来就能通，也不能用探针判恢复。 */
-        if (window_down_ok &&
-            cf_a64_load(&rt->h3_degraded_until_ms) != 0) {
-            cf_a64_store(&rt->h3_degraded_until_ms, 0);
-            atomic_store_explicit(&rt->h3_bh_streak, 0, memory_order_relaxed);
-            cf_a64_store(&rt->qos_suspect_until_ms, 0);
-            log_msg("[UDP/H3] [%s] 检测到线路恢复（5s 内新增下行达标），解除线路级限速降级保持，恢复正常切换",
-                    carrier_display_name(rt->spec.mode));
+        if (window_down_ok && degraded_mode) {
+            long long degraded_since = cf_a64_load(&rt->h3_degraded_since_ms);
+            if ((long long)prev_snap_ms >= degraded_since) {
+                cf_a64_store(&rt->h3_degraded_until_ms, 0);
+                cf_a64_store(&rt->h3_degraded_since_ms, 0);
+                atomic_store_explicit(&rt->h3_bh_streak, 0, memory_order_relaxed);
+                cf_a64_store(&rt->qos_suspect_until_ms, 0);
+                degraded_mode = 0;
+                log_msg("[UDP/H3] [%s] 检测到线路恢复（降级后完整 5s 窗口新增下行达标），解除线路级限速降级保持，恢复正常切换",
+                        carrier_display_name(rt->spec.mode));
+            }
         }
 
         /* ── 降级保持 ──────────────────────────────────────────────────
@@ -11649,6 +11675,7 @@ static int prune_udp_sessions(CarrierRuntime *rt, int64_t cur_ms) {
             atomic_store_explicit(&rt->h3_bh_streak, streak, memory_order_relaxed);
             if (streak >= H3_BH_STREAK_LIMIT) {
                 long long hold_until = now_v + H3_DEGRADED_HOLD_MS;
+                cf_a64_store(&rt->h3_degraded_since_ms, now_v);
                 cf_a64_store(&rt->h3_degraded_until_ms, hold_until);
                 atomic_store_explicit(&rt->h3_bh_streak, 0, memory_order_relaxed);
                 /* 同步登记 QoS 窗口：健康检查在窗口内不会把节点判死，扫描也不会误判空池 */
@@ -11923,6 +11950,7 @@ static void *carrier_udp_thread(void *arg) {
                                 for (int s = 0; s < sent_n; s++) {
                                     sess->bytes_down += (uint64_t)d_msgs[s].msg_len;
                                 }
+                                sess->pkts_down += (uint64_t)sent_n;
                                 sess->last_down_ms = cur_ms;
                                 sess->bytes_up_at_down = sess->bytes_up;
                             }
@@ -11933,6 +11961,7 @@ static void *carrier_udp_thread(void *arg) {
                                                           (struct sockaddr *)&sess->client_addr, sess->client_addr_len);
                                     if (sent > 0) {
                                         sess->bytes_down += (uint64_t)sent;
+                                        sess->pkts_down++;
                                         sess->last_down_ms = cur_ms;
                                         sess->bytes_up_at_down = sess->bytes_up;
                                     } else {
@@ -11958,6 +11987,7 @@ static void *carrier_udp_thread(void *arg) {
                         ssize_t sent = sendto(reply_fd2, buf, (size_t)n, 0, (struct sockaddr *)&sess->client_addr, sess->client_addr_len);
                         if (sent > 0) {
                             sess->bytes_down += (uint64_t)sent;
+                            sess->pkts_down++;
                             sess->last_down_ms = cur_ms;
                             sess->bytes_up_at_down = sess->bytes_up;
                         } else {
@@ -12722,6 +12752,7 @@ int main(int argc, char **argv) {
             cf_a64_init(&rt->qos_suspect_until_ms, 0);
             atomic_init(&rt->qos_switch_used, 0);
             cf_a64_init(&rt->h3_degraded_until_ms, 0);
+            cf_a64_init(&rt->h3_degraded_since_ms, 0);
             cf_a64_init(&rt->h3_last_bh_ms, 0);
             atomic_init(&rt->h3_bh_streak, 0);
             atomic_init(&rt->maint_pending, 0);
