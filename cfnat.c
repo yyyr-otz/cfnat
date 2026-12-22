@@ -7058,7 +7058,7 @@ static size_t quic_probe_batch_multi_round(CarrierRuntime *rt,
     }
 
     for (int r = 0; r < probe_rounds && atomic_load(&g_running); r++) {
-        if (r > 0 && sleep_interruptible_ms(120) != 0) break;
+        if (r > 0 && sleep_interruptible_ms(50) != 0) break;
 
         int need_v4 = 0, need_v6 = 0;
         size_t active_cnt = 0;
@@ -7079,7 +7079,7 @@ static size_t quic_probe_batch_multi_round(CarrierRuntime *rt,
         socket_t fd6 = need_v6 ? quic_open_probe_socket(AF_INET6) : INVALID_SOCKET;
         if (cfnat_socket_invalid(fd4) && cfnat_socket_invalid(fd6)) break;
 
-        quic_batch_probe(rt, fd4, fd6, target_port, timeout_ms, round_items, active_cnt, active_cnt, 20);
+        quic_batch_probe(rt, fd4, fd6, target_port, timeout_ms, round_items, active_cnt, active_cnt, 5);
         if (cfnat_socket_valid(fd4)) close(fd4);
         if (cfnat_socket_valid(fd6)) close(fd6);
 
@@ -7279,8 +7279,8 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
 
     long total_start = now_ms();
 
-    /* 1. TCP 扫描结束后冷却 500ms，让路由器 conntrack 与出口突发配额先回落 */
-    if (sleep_interruptible_ms(500) != 0) return udp_res;
+    /* 1. TCP 扫描结束后短暂冷却 100ms，错开 TCP 尾包与 conntrack 峰值 */
+    if (sleep_interruptible_ms(100) != 0) return udp_res;
 
     /* 2. 金丝雀单点探路：批量开测前先单发验证头部节点，确认未触发 UDP QoS / 阻断 */
     /* 金丝雀重试跨度必须覆盖典型 QoS 窗口（实测 5~30s）：
@@ -7316,11 +7316,11 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
         return udp_res;
     }
 
-    /* 金丝雀成功后间隔 300ms 再开首批，避免紧贴金丝雀触发瞬时令牌桶 */
-    if (sleep_interruptible_ms(300) != 0) return udp_res;
+    /* 金丝雀成功后短暂间隔 50ms 再开首批 */
+    if (sleep_interruptible_ms(50) != 0) return udp_res;
 
-    /* 3. 小批次 (<= 6) + 每批重建 socket 换源端口 + 发包节拍 */
-    size_t batch_size = 6;
+    /* 3. 中等批次 (<= 16，单轮突发 ~19KB) + 每批重建 socket 换源端口 + 5ms 发包节拍 */
+    size_t batch_size = 16;
     if (desired_count * 2 < batch_size) batch_size = desired_count * 2;
     if (batch_size < 2) batch_size = 2;
 
@@ -7346,7 +7346,7 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
     /* 阶段一：小批次遍历原 TCP 候选池，每批独立源端口并测 num 轮；
      * 若金丝雀刚通但第 1 批并发全无回包，自动降级为单点节拍模式（每 IP 独立 socket + 150ms 间隔），避免继续齐射加深 QoS */
     while (offset < count && udp_res.len < desired_count && atomic_load(&g_running)) {
-        if (batch_idx > 1 && sleep_interruptible_ms(250) != 0) break;
+        if (batch_idx > 1 && sleep_interruptible_ms(100) != 0) break;
 
         size_t cur_len = count - offset;
         if (cur_len > batch_size) cur_len = batch_size;
@@ -7503,7 +7503,7 @@ static ResultList filter_udp_candidates_from_tcp_core(CarrierRuntime *rt, const 
                 size_t round_added = 0;
                 size_t round_resp = 0;
                 for (size_t d_off = 0; d_off < derived_count && udp_res.len < desired_count && atomic_load(&g_running); d_off += batch_size) {
-                    if (sleep_interruptible_ms(250) != 0) break;
+                    if (sleep_interruptible_ms(100) != 0) break;
                     size_t d_len = derived_count - d_off;
                     if (d_len > batch_size) d_len = batch_size;
                     size_t b_resp = 0;
